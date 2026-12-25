@@ -1,0 +1,36 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+  }
+  body {
+    background-color: #F5FAFC;
+    color: #18323D;
+    font-family: "Inter", "Noto Sans Kannada", "Noto Sans Devanagari", "Noto Sans Tamil", "Noto Sans Telugu", system-ui, sans-serif;
+  }
+}
+
+.glass-card {
+  background: rgba(255, 255, 255, 0.86);
+  backdrop-filter: blur(12px);
+  border: 1px solid rgba(23, 107, 135, 0.12);
+}
+
+.cb-input {
+  @apply w-full rounded-xl border border-[#176B87]/20 bg-white px-3.5 py-2.5 text-sm text-[#18323D] outline-none transition focus:border-[#176B87] focus:ring-2 focus:ring-[#64CCC5]/40;
+}
+
+.cb-btn-primary {
+  @apply inline-flex items-center justify-center gap-2 rounded-xl bg-[#176B87] px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-[#115066] disabled:cursor-not-allowed disabled:opacity-60;
+}
+
+.cb-btn-secondary {
+  @apply inline-flex items-center justify-center gap-2 rounded-xl border border-[#176B87]/25 bg-white px-4 py-2.5 text-sm font-semibold text-[#176B87] transition hover:bg-[#F5FAFC] disabled:cursor-not-allowed disabled:opacity-60;
+}
+
+.cb-btn-danger {
+  @apply inline-flex items-center justify-center gap-2 rounded-xl bg-rose-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-rose-700 disabled:cursor-not-allowed disabled:opacity-60;
+}

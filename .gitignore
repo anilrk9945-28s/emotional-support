@@ -1,0 +1,22 @@
+# Secrets & Environment
+.env
+backend/.env
+frontend/.env
+*.env.local
+
+# Databases & Private Uploaded Media
+*.db
+*.sqlite
+*.sqlite3
+backend/private_storage/
+backend/instance/
+
+# Python / Node build artifacts
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+frontend/node_modules/
+frontend/dist/
+*.tsbuildinfo
