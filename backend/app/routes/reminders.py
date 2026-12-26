@@ -1,5 +1,5 @@
 from flask import Blueprint, request, jsonify, send_file
-from flask_jwt_extended import jwt_required
+from flask_jwt_extended import jwt_required, verify_jwt_in_request
 from app.models import MedicationEvent, GeneratedAudio, Patient
 from app.providers import get_storage
 from app.i18n.reminder_generator import build_reminder_content
@@ -9,6 +9,7 @@ from app.services.security import (
     get_guardian_patient_ids,
     get_current_user,
     guardian_owns_patient,
+    verify_push_action_token,
 )
 from app.services.ack_service import process_patient_response
 from app.services.scheduler_service import (
@@ -71,16 +72,90 @@ def respond_to_event(event_id: str):
         return jsonify({"error": "response_type must be taken, not_taken, or remind_later."}), 400
 
     channel = "guardian_manual" if user.role == "guardian" else "smartphone_web"
-    result = process_patient_response(
-        event=event,
-        response_type=response_type,
-        channel=channel,
-        raw_input=data.get("raw_input") or response_type,
-        defer_minutes=int(data.get("defer_minutes") or 15),
-        notes=data.get("notes"),
-        actor_user_id=user.id,
-        actor_role=user.role,
-    )
+    try:
+        result = process_patient_response(
+            event=event,
+            response_type=response_type,
+            channel=channel,
+            raw_input=data.get("raw_input") or response_type,
+            defer_minutes=int(data.get("defer_minutes") or 10),
+            notes=data.get("notes"),
+            actor_user_id=user.id,
+            actor_role=user.role,
+        )
+    except PermissionError as exc:
+        return jsonify({"error": str(exc)}), 409
+    return jsonify(result), 200
+
+
+@reminders_bp.route("/events/<event_id>/push-action", methods=["POST"])
+def respond_via_push_action(event_id: str):
+    """Authenticated endpoint for interactive Service Worker notification buttons.
+
+    Accepts either:
+    - A valid HMAC-signed `action_token` bound to `(event_id, patient_id)`, OR
+    - A valid Bearer JWT authorized for that patient.
+
+    Prevents duplicate final responses and validates strict patient ownership.
+    """
+    event = MedicationEvent.query.get(event_id)
+    if not event:
+        return jsonify({"error": "Medication reminder event not found."}), 404
+
+    data = request.get_json(silent=True) or {}
+    raw_action = (data.get("action") or data.get("response_type") or "").strip().lower()
+    action_map = {
+        "taken": "taken",
+        "i_will_take": "remind_later",
+        "remind_later": "remind_later",
+        "not_taken": "not_taken",
+    }
+    response_type = action_map.get(raw_action)
+    if not response_type:
+        return jsonify({"error": "Invalid action. Expected: taken, i_will_take, or not_taken."}), 400
+
+    # Authenticate request (signed push token OR JWT)
+    actor_user_id = None
+    actor_role = "patient"
+    token = (data.get("action_token") or "").strip()
+    if token:
+        payload = verify_push_action_token(token, max_age_seconds=86400)
+        if not payload:
+            return jsonify({"error": "Invalid or expired notification action token."}), 401
+        if payload["event_id"] != event.id or payload["patient_id"] != event.patient_id:
+            return jsonify({"error": "Action token does not match this patient medication record."}), 403
+        if event.patient and event.patient.user_id:
+            actor_user_id = event.patient.user_id
+    else:
+        try:
+            verify_jwt_in_request()
+        except Exception:
+            return jsonify({"error": "Authentication required."}), 401
+        ok, _, user = authorized_for_patient(event.patient_id)
+        if not ok or not user:
+            return jsonify({"error": "Unauthorized for this medication record."}), 403
+        actor_user_id = user.id
+        actor_role = user.role
+
+    try:
+        result = process_patient_response(
+            event=event,
+            response_type=response_type,
+            channel="web_push_action",
+            raw_input=f"PUSH:{raw_action.upper()}",
+            defer_minutes=10,  # I WILL TAKE always re-schedules after 10 minutes
+            actor_user_id=actor_user_id,
+            actor_role=actor_role,
+        )
+    except PermissionError as exc:
+        return jsonify({"error": str(exc)}), 409
+
+    messages = {
+        "taken": "Thank you! Medicine marked as TAKEN and your guardian has been notified.",
+        "remind_later": "Okay! We will remind you again in 10 minutes.",
+        "not_taken": "Recorded as NOT TAKEN. Your guardian has been notified immediately.",
+    }
+    result["confirmation_message"] = messages[response_type]
     return jsonify(result), 200
 
 
@@ -100,6 +175,29 @@ def trigger_scheduler_tick(guardian):
     """Idempotent manual scheduler run for testing/ops inside guardian workspace."""
     stats = process_due_and_escalations()
     return jsonify({"stats": stats}), 200
+
+
+@reminders_bp.route("/monitors", methods=["GET"])
+@jwt_required()
+def list_response_monitors():
+    """Inspect active/completed DB-backed medication response monitors."""
+    from app.models import MedicationResponseMonitor
+
+    user = get_current_user()
+    if not user:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    q = MedicationResponseMonitor.query
+    if user.role == "guardian" and user.guardian_profile:
+        pids = get_guardian_patient_ids(user.guardian_profile)
+        q = q.filter(MedicationResponseMonitor.patient_id.in_(pids)) if pids else q.filter(False)
+    elif user.role == "patient" and user.patient_profile:
+        q = q.filter_by(patient_id=user.patient_profile.id)
+    else:
+        return jsonify({"error": "Unauthorized"}), 403
+
+    monitors = q.order_by(MedicationResponseMonitor.updated_at.desc()).limit(100).all()
+    return jsonify({"monitors": [m.to_dict() for m in monitors]}), 200
 
 
 @reminders_bp.route("/preview-message", methods=["POST"])

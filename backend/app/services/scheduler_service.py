@@ -26,7 +26,9 @@ from app.providers import (
     get_voice_provider,
     get_storage,
 )
-from app.services.notification_service import notify_patient_guardians
+from app.services.notification_service import notify_patient_guardians, send_patient_reminder_email
+from app.services.push_service import send_web_push_to_patient
+from app.services.monitor_service import start_or_restart_monitor, process_response_monitors
 from app.services.security import normalize_e164_phone
 
 logger = logging.getLogger("carebridge.scheduler")
@@ -192,8 +194,14 @@ def _ensure_message_and_audio(event: MedicationEvent):
 
 
 def dispatch_event(event: MedicationEvent, is_followup: bool = False) -> MedicationEvent:
-    """Send reminder via patient's preferred delivery channels without faking success."""
-    patient = event.patient
+    """Send reminder via patient's own channels (IVR, SMS, patient email, voice note).
+
+    Guardian email is NEVER used as a fallback for patient medication reminders.
+    """
+    patient = db.session.get(Patient, event.patient_id)
+    if not patient:
+        logger.error("Cannot dispatch event %s: patient_id=%s not found.", event.id, event.patient_id)
+        return event
     now = datetime.now(timezone.utc)
     _ensure_message_and_audio(event)
 
@@ -251,6 +259,48 @@ def dispatch_event(event: MedicationEvent, is_followup: bool = False) -> Medicat
             if sms_res.status == "failed":
                 any_failed = True
 
+    # Send medication reminder email directly to the PATIENT'S registered email (never guardian email!)
+    phase_label = "Follow-up Reminder" if is_followup else "Medicine Time Reminder"
+    med_name = event.medication.medicine_name if event.medication else "Scheduled Medicine"
+    reminder_subject = f"CareBridge AI – {phase_label}: {med_name}"
+    reminder_body = (
+        f"Hello {patient.affectionate_name or patient.full_name},\n\n"
+        f"{event.reminder_message.message_text if event.reminder_message else f'It is time for your scheduled medicine ({med_name}).'}\n\n"
+        f"Medication: {med_name}\n"
+        f"Scheduled: {event.scheduled_local_date} at {event.scheduled_local_time}\n"
+        f"Instructions: {event.medication.instructions if (event.medication and event.medication.instructions) else 'Follow your doctor instructions.'}\n\n"
+        "Please take care and stay healthy!\n— CareBridge AI"
+    )
+    email_log, email_ok = send_patient_reminder_email(
+        patient=patient,
+        subject=reminder_subject,
+        body=reminder_body,
+        event_id=event.id,
+        dedupe_key=f"patient_reminder_email:{event.id}:{'f' if is_followup else 'i'}:{event.retry_count}",
+    )
+    if email_ok:
+        any_accepted = True
+        notes.append(f"Patient email {email_log.status} ({email_log.recipient})")
+    else:
+        notes.append(f"Patient email: {email_log.error_message or email_log.status}")
+
+    # Send interactive persistent Web Push notification to all active devices for THIS PATIENT
+    push_res = send_web_push_to_patient(
+        patient=patient,
+        title="CareBridge AI - Medicine Reminder",
+        body="It is time to take your scheduled medicine.",
+        url="/patient",
+        tag=f"med-{event.id}",
+        event_id=event.id,
+    )
+    if push_res["sent"] > 0:
+        any_accepted = True
+        notes.append(f"Web Push sent to {push_res['sent']}/{push_res['total_devices']} device(s)")
+    elif push_res["total_devices"] > 0 and (push_res["failed"] > 0 or push_res["expired"] > 0):
+        notes.append(f"Web Push: {push_res['expired']} expired, {push_res['failed']} failed")
+    elif not push_res["configured"]:
+        notes.append("Web Push: VAPID keys not configured")
+
     if is_followup:
         event.followup_sent_at = now
         event.retry_count = (event.retry_count or 0) + 1
@@ -271,9 +321,8 @@ def dispatch_event(event: MedicationEvent, is_followup: bool = False) -> Medicat
 
     event.delivery_detail = " | ".join(notes)
 
-    # Always notify guardian dashboard (and email/SMS if configured) when medicine time arrives!
-    phase_label = "Follow-up Reminder" if is_followup else "Medicine Time Reminder"
-    med_name = event.medication.medicine_name if event.medication else "Scheduled Medicine"
+    # Record a DASHBOARD-ONLY log for guardians so they see dispatch status WITHOUT receiving
+    # the patient's medication reminder by email or SMS (missed/not-taken/confirmation alerts still email guardians!).
     voice_note_line = (
         "Attached family voice note: YES (ready in Patient Portal)"
         if event.voice_sample_id
@@ -286,30 +335,41 @@ def dispatch_event(event: MedicationEvent, is_followup: bool = False) -> Medicat
     )
     notify_patient_guardians(
         patient=patient,
-        alert_type="reminder_sms" if any_accepted else "call_failure",
+        alert_type="reminder_dispatched",
         subject=f"CareBridge AI – {phase_label}: {med_name} ({patient.full_name})",
         body=(
-            f"Scheduled time arrived for {patient.full_name} ({normalized_mobile}).\n"
-            f"Medication: {med_name} ({event.scheduled_local_date} at {event.scheduled_local_time})\n"
-            f"Message: {event.reminder_message.message_text if event.reminder_message else ''}\n\n"
+            f"Scheduled reminder processed for {patient.full_name} ({normalized_mobile}).\n"
+            f"Patient email: {patient.email or 'MISSING — reminder email NOT sent'}\n"
+            f"Medication: {med_name} ({event.scheduled_local_date} at {event.scheduled_local_time})\n\n"
             f"{delivery_summary}"
         ),
         event_id=event.id,
         dedupe_prefix=f"dispatched:{event.id}:{'f' if is_followup else 'i'}:{event.retry_count}",
+        channels_override=["dashboard"],
     )
+
+    # Start/restart DB-backed pending response monitor (15 min -> follow-up push -> 10 min -> UNCONFIRMED)
+    # Survives server restarts and restarts cleanly whenever a deferred (I WILL TAKE) reminder re-fires!
+    start_or_restart_monitor(event=event, patient=patient, triggered_at=now)
 
     db.session.commit()
     return event
 
 
 def process_due_and_escalations() -> dict:
-    """Single idempotent tick executed by APScheduler or dedicated worker."""
+    """Single idempotent, restart-safe tick executed by APScheduler or dedicated worker."""
     now = datetime.now(timezone.utc)
-    stats = {"generated": 0, "dispatched": 0, "followups": 0, "escalated": 0}
+    stats = {
+        "generated": 0,
+        "dispatched": 0,
+        "followups": 0,
+        "escalated": 0,
+        "marked_unconfirmed": 0,
+    }
 
     stats["generated"] = generate_upcoming_events(horizon_hours=24)
 
-    # 1. Dispatch due scheduled or deferred events
+    # 1. Dispatch due scheduled or deferred (I WILL TAKE) events
     due_events = MedicationEvent.query.filter(
         db.or_(
             db.and_(
@@ -328,13 +388,26 @@ def process_due_and_escalations() -> dict:
         dispatch_event(ev, is_followup=is_re)
         stats["dispatched"] += 1
 
-    # 2. Gentle follow-up & caregiver escalation for unacknowledged events
+    # 2. Process DB-backed pending response monitors (15m follow-up push -> 10m UNCONFIRMED + guardian email)
+    mon_stats = process_response_monitors(now=now)
+    stats["followups"] += mon_stats["followup_pushes"]
+    stats["marked_unconfirmed"] += mon_stats["marked_unconfirmed"]
+    stats["escalated"] += mon_stats["marked_unconfirmed"]
+
+    # 3. Legacy fallback ONLY for events that do not have a MedicationResponseMonitor record
+    from app.models import MedicationResponseMonitor
+
+    monitored_event_ids = {
+        row[0] for row in db.session.query(MedicationResponseMonitor.event_id).all()
+    }
     pending_events = MedicationEvent.query.filter(
         MedicationEvent.status.in_(["sent", "delivered"]),
         MedicationEvent.notification_sent_at.isnot(None),
     ).all()
 
     for ev in pending_events:
+        if ev.id in monitored_event_ids:
+            continue
         patient = ev.patient
         if not patient:
             continue

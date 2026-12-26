@@ -67,6 +67,7 @@ def create_app(config_name: str = "development") -> Flask:
     from app.routes.reports import reports_bp
     from app.routes.emergency import emergency_bp
     from app.routes.i18n_routes import i18n_bp
+    from app.routes.push import push_bp
 
     for bp in (
         auth_bp,
@@ -81,6 +82,7 @@ def create_app(config_name: str = "development") -> Flask:
         reports_bp,
         emergency_bp,
         i18n_bp,
+        push_bp,
     ):
         app.register_blueprint(bp)
 

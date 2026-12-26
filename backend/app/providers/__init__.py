@@ -115,4 +115,12 @@ def get_integrations_status() -> dict:
             "configured": storage.is_configured(),
             "required_env": [] if storage.backend == "local" else ["S3_BUCKET_NAME", "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY"],
         },
+        "web_push": {
+            "provider": "pywebpush (VAPID)",
+            "configured": bool(
+                (current_app.config.get("VAPID_PUBLIC_KEY") or "").strip()
+                and (current_app.config.get("VAPID_PRIVATE_KEY") or "").strip()
+            ),
+            "required_env": ["VAPID_PUBLIC_KEY", "VAPID_PRIVATE_KEY"],
+        },
     }

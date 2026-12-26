@@ -520,3 +520,473 @@ def test_reauthorize_voice_default_note_tones_and_scripted_video(client):
     assert vid["subtitles"][1]["text"] == "Decorating the home on Diwali with my family"
     assert scripted.get_json()["script"]["theme"] == "festive_glow"
 
+
+def test_email_recipient_separation_patient_vs_guardian(client, app, monkeypatch):
+    """Ensure medication reminders email PATIENT only, never guardian, while alerts email guardian."""
+    from unittest.mock import MagicMock
+    from app.providers.base import ProviderResult
+    from app.services.scheduler_service import dispatch_event
+
+    sent_emails = []
+
+    class FakeEmailProvider:
+        provider = "smtp"
+        is_configured = True
+
+        def send_email(self, to_email, subject, body):
+            sent_emails.append({"to": to_email, "subject": subject, "body": body})
+            return ProviderResult(ok=True, status="sent", provider="smtp", message="Sent (test stub)")
+
+    monkeypatch.setattr("app.services.notification_service.get_email_provider", lambda: FakeEmailProvider())
+
+    # Guardian and Patient have TWO DIFFERENT email addresses
+    reg = register_guardian_helper(client, email="guardian.owner@example.com", name="Guardian Owner")
+    gtoken = reg["access_token"]
+
+    p_with_email = _create_patient(
+        client,
+        gtoken,
+        full_name="Patient Lakshmi",
+        email="patient.lakshmi@example.com",
+        mobile_number="+919800011122",
+        access_pin="1111",
+    )
+    pid = p_with_email["patient"]["id"]
+    med = _create_medication(client, gtoken, pid)
+
+    with app.app_context():
+        ev = MedicationEvent(
+            patient_id=pid,
+            medication_id=med["id"],
+            schedule_id=med["schedules"][0]["id"],
+            slot_label="morning",
+            scheduled_for_utc=datetime.now(timezone.utc),
+            scheduled_local_date=date.today().isoformat(),
+            scheduled_local_time="08:00",
+            status="scheduled",
+        )
+        db.session.add(ev)
+        db.session.commit()
+        ev_id = ev.id
+
+        # 1. Dispatch medication reminder -> MUST go ONLY to patient email!
+        sent_emails.clear()
+        dispatch_event(ev)
+        assert [e["to"] for e in sent_emails] == ["patient.lakshmi@example.com"]
+        assert "Medicine Time Reminder" in sent_emails[0]["subject"]
+        assert not any(e["to"] == "guardian.owner@example.com" for e in sent_emails)
+
+        # Guardian received ONLY a dashboard log (no email!) for the reminder dispatch
+        disp_logs = NotificationLog.query.filter_by(event_id=ev_id, alert_type="reminder_dispatched").all()
+        assert len(disp_logs) == 1
+        assert disp_logs[0].channel == "dashboard"
+
+    # 2. Patient confirms dose taken -> guardian email gets dose confirmation alert!
+    sent_emails.clear()
+    plogin = client.post("/api/auth/login/patient", json={"mobile_number": "+919800011122", "access_pin": "1111"})
+    ptoken = plogin.get_json()["access_token"]
+    ack = client.post(
+        f"/api/reminders/events/{ev_id}/respond",
+        json={"response_type": "taken"},
+        headers=auth_headers(ptoken),
+    )
+    assert ack.status_code == 200
+    assert [e["to"] for e in sent_emails] == ["guardian.owner@example.com"]
+    assert "Dose Confirmed" in sent_emails[0]["subject"]
+
+    # 3. Missed medication (no_response) -> guardian email gets missed alert!
+    past = datetime.now(timezone.utc) - timedelta(minutes=45)
+    with app.app_context():
+        ev_missed = MedicationEvent(
+            patient_id=pid,
+            medication_id=med["id"],
+            schedule_id=med["schedules"][0]["id"],
+            slot_label="night",
+            scheduled_for_utc=past,
+            scheduled_local_date=past.strftime("%Y-%m-%d"),
+            scheduled_local_time="21:00",
+            status="sent",
+            notification_sent_at=past,
+            followup_sent_at=past + timedelta(minutes=15),
+        )
+        db.session.add(ev_missed)
+        db.session.commit()
+        sent_emails.clear()
+        process_due_and_escalations()
+        assert any(e["to"] == "guardian.owner@example.com" and "Alert" in e["subject"] for e in sent_emails)
+        assert not any(e["to"] == "patient.lakshmi@example.com" for e in sent_emails)
+
+    # 4. Patient WITHOUT email -> logs clear error & NEVER falls back to guardian email!
+    p_no_email = _create_patient(
+        client,
+        gtoken,
+        full_name="No Email Patient",
+        email="",
+        mobile_number="+919800055566",
+    )
+    p2_id = p_no_email["patient"]["id"]
+    med2 = _create_medication(client, gtoken, p2_id)
+    with app.app_context():
+        ev2 = MedicationEvent(
+            patient_id=p2_id,
+            medication_id=med2["id"],
+            schedule_id=med2["schedules"][0]["id"],
+            slot_label="afternoon",
+            scheduled_for_utc=datetime.now(timezone.utc),
+            scheduled_local_date=date.today().isoformat(),
+            scheduled_local_time="13:00",
+            status="scheduled",
+        )
+        db.session.add(ev2)
+        db.session.commit()
+        ev2_id = ev2.id
+        sent_emails.clear()
+        dispatch_event(ev2)
+        # ZERO emails sent — guardian did NOT receive patient's reminder!
+        assert sent_emails == []
+        fail_log = NotificationLog.query.filter_by(event_id=ev2_id, alert_type="patient_reminder_email").first()
+        assert fail_log is not None
+        assert fail_log.status == "failed"
+        assert fail_log.recipient is None
+        assert "missing" in fail_log.error_message.lower()
+
+
+def test_web_push_patient_subscription_multidevice_and_expiry(client, app, monkeypatch):
+    from types import SimpleNamespace
+    from pywebpush import WebPushException
+    from app.models import PushSubscription
+    from app.services.scheduler_service import dispatch_event
+
+    app.config["VAPID_PUBLIC_KEY"] = "TEST_PUBLIC_KEY_ONLY"
+    app.config["VAPID_PRIVATE_KEY"] = "TEST_PRIVATE_KEY_SECRET"
+    app.config["VAPID_CLAIMS_SUB"] = "mailto:test@example.com"
+
+    # 1. Public key endpoint exposes ONLY public key (never private key)
+    pk = client.get("/api/push/vapid-public-key")
+    assert pk.status_code == 200
+    assert pk.get_json()["configured"] is True
+    assert pk.get_json()["public_key"] == "TEST_PUBLIC_KEY_ONLY"
+    assert "TEST_PRIVATE_KEY_SECRET" not in pk.data.decode("utf-8")
+
+    reg = register_guardian_helper(client, email="guard.push@example.com")
+    gtoken = reg["access_token"]
+    p = _create_patient(
+        client,
+        gtoken,
+        email="pat.push@example.com",
+        mobile_number="+919811122233",
+        access_pin="4321",
+    )
+    pid = p["patient"]["id"]
+    med = _create_medication(client, gtoken, pid)
+
+    # 2. Guardian JWT MUST be forbidden from subscribing as a patient
+    g_sub = client.post(
+        "/api/push/subscribe",
+        json={"endpoint": "https://fcm.googleapis.com/fcm/send/guardian", "keys": {"p256dh": "a", "auth": "b"}},
+        headers=auth_headers(gtoken),
+    )
+    assert g_sub.status_code == 403
+
+    # 3. Patient subscribes TWO devices
+    plogin = client.post("/api/auth/login/patient", json={"mobile_number": "+919811122233", "access_pin": "4321"})
+    ptoken = plogin.get_json()["access_token"]
+
+    s1 = client.post(
+        "/api/push/subscribe",
+        json={"endpoint": "https://fcm.googleapis.com/fcm/send/device-1", "keys": {"p256dh": "k1", "auth": "a1"}},
+        headers=auth_headers(ptoken),
+    )
+    assert s1.status_code == 201
+    s2 = client.post(
+        "/api/push/subscribe",
+        json={"endpoint": "https://fcm.googleapis.com/fcm/send/device-2-expired", "keys": {"p256dh": "k2", "auth": "a2"}},
+        headers=auth_headers(ptoken),
+    )
+    assert s2.status_code == 201
+    assert s2.get_json()["active_devices"] == 2
+
+    # 4. Dispatch medication reminder: device-1 succeeds, device-2 returns HTTP 410 (expired) -> auto-deactivated
+    pushed_endpoints = []
+
+    def fake_webpush(subscription_info, data, vapid_private_key, vapid_claims, ttl=3600):
+        ep = subscription_info["endpoint"]
+        pushed_endpoints.append(ep)
+        if "expired" in ep:
+            resp = SimpleNamespace(status_code=410, text="Gone")
+            raise WebPushException("Subscription expired", response=resp)
+        return SimpleNamespace(status_code=201)
+
+    monkeypatch.setattr("pywebpush.webpush", fake_webpush)
+
+    with app.app_context():
+        ev = MedicationEvent(
+            patient_id=pid,
+            medication_id=med["id"],
+            schedule_id=med["schedules"][0]["id"],
+            slot_label="morning",
+            scheduled_for_utc=datetime.now(timezone.utc),
+            scheduled_local_date=date.today().isoformat(),
+            scheduled_local_time="08:00",
+            status="scheduled",
+        )
+        db.session.add(ev)
+        db.session.commit()
+        dispatch_event(ev)
+
+        assert len(pushed_endpoints) == 2
+        active = PushSubscription.query.filter_by(patient_id=pid, is_active=True).all()
+        inactive = PushSubscription.query.filter_by(patient_id=pid, is_active=False).all()
+        assert len(active) == 1 and active[0].endpoint.endswith("device-1")
+        assert len(inactive) == 1 and inactive[0].endpoint.endswith("device-2-expired")
+
+
+def test_interactive_push_action_buttons_auth_dedupe_and_defer(client, app, monkeypatch):
+    """Test TAKEN, I WILL TAKE (10m defer + re-respond), NOT TAKEN, duplicate blocking, and ownership."""
+    from app.providers.base import ProviderResult
+    from app.services.security import create_push_action_token
+
+    sent_emails = []
+
+    class FakeEmail:
+        provider = "smtp"
+        is_configured = True
+
+        def send_email(self, to_email, subject, body):
+            sent_emails.append({"to": to_email, "subject": subject})
+            return ProviderResult(ok=True, status="sent", provider="smtp", message="ok")
+
+    monkeypatch.setattr("app.services.notification_service.get_email_provider", lambda: FakeEmail())
+
+    reg = register_guardian_helper(client, email="guard.act@example.com")
+    gtoken = reg["access_token"]
+    p1 = _create_patient(client, gtoken, full_name="Patient One", email="p1@example.com", mobile_number="+919800010001")
+    p2 = _create_patient(client, gtoken, full_name="Patient Two", email="p2@example.com", mobile_number="+919800020002")
+    p1_id = p1["patient"]["id"]
+    p2_id = p2["patient"]["id"]
+    med1 = _create_medication(client, gtoken, p1_id)
+
+    with app.app_context():
+        ev = MedicationEvent(
+            patient_id=p1_id,
+            medication_id=med1["id"],
+            schedule_id=med1["schedules"][0]["id"],
+            slot_label="morning",
+            scheduled_for_utc=datetime.now(timezone.utc),
+            scheduled_local_date=date.today().isoformat(),
+            scheduled_local_time="08:00",
+            status="sent",
+            notification_sent_at=datetime.now(timezone.utc),
+        )
+        db.session.add(ev)
+        db.session.commit()
+        ev_id = ev.id
+        valid_token = create_push_action_token(ev_id, p1_id)
+        wrong_patient_token = create_push_action_token(ev_id, p2_id)
+
+    # 1. Unauthenticated -> 401
+    assert client.post(f"/api/reminders/events/{ev_id}/push-action", json={"action": "taken"}).status_code == 401
+
+    # 2. Wrong patient token -> 403
+    wrong = client.post(
+        f"/api/reminders/events/{ev_id}/push-action",
+        json={"action": "taken", "action_token": wrong_patient_token},
+    )
+    assert wrong.status_code == 403
+
+    # 3. I WILL TAKE -> DEFERRED + 10 min snooze
+    sent_emails.clear()
+    defer = client.post(
+        f"/api/reminders/events/{ev_id}/push-action",
+        json={"action": "i_will_take", "action_token": valid_token},
+    )
+    assert defer.status_code == 200
+    assert defer.get_json()["event"]["status"] == "deferred"
+    assert defer.get_json()["event"]["deferred_until_utc"] is not None
+    assert "10 minutes" in defer.get_json()["confirmation_message"]
+
+    # 4. Patient CAN respond again after deferred -> NOT TAKEN emails guardian immediately!
+    not_taken = client.post(
+        f"/api/reminders/events/{ev_id}/push-action",
+        json={"action": "not_taken", "action_token": valid_token},
+    )
+    assert not_taken.status_code == 200
+    assert not_taken.get_json()["event"]["status"] == "reported_not_taken"
+    assert not_taken.get_json()["event"]["response_received_at"] is not None
+    assert any(e["to"] == "guard.act@example.com" and "Not Taken" in e["subject"] for e in sent_emails)
+
+    # 5. Duplicate response AFTER final response -> blocked with 409!
+    dup = client.post(
+        f"/api/reminders/events/{ev_id}/push-action",
+        json={"action": "taken", "action_token": valid_token},
+    )
+    assert dup.status_code == 409
+
+    # 6. Fresh event: TAKEN updates status + emails guardian + blocks duplicate
+    with app.app_context():
+        ev2 = MedicationEvent(
+            patient_id=p1_id,
+            medication_id=med1["id"],
+            schedule_id=med1["schedules"][0]["id"],
+            slot_label="evening",
+            scheduled_for_utc=datetime.now(timezone.utc) + timedelta(minutes=2),
+            scheduled_local_date=date.today().isoformat(),
+            scheduled_local_time="18:00",
+            status="sent",
+            notification_sent_at=datetime.now(timezone.utc),
+        )
+        db.session.add(ev2)
+        db.session.commit()
+        ev2_id = ev2.id
+        tok2 = create_push_action_token(ev2_id, p1_id)
+
+    sent_emails.clear()
+    taken = client.post(
+        f"/api/reminders/events/{ev2_id}/push-action",
+        json={"action": "taken", "action_token": tok2},
+    )
+    assert taken.status_code == 200
+    assert taken.get_json()["event"]["status"] == "acknowledged_taken"
+    assert any(e["to"] == "guard.act@example.com" and "Dose Confirmed" in e["subject"] for e in sent_emails)
+    assert client.post(
+        f"/api/reminders/events/{ev2_id}/push-action",
+        json={"action": "not_taken", "action_token": tok2},
+    ).status_code == 409
+
+
+def test_automatic_response_monitoring_15m_10m_unconfirmed_and_restart(client, app, monkeypatch):
+    """Verify DB-backed 15m -> follow-up push -> 10m -> UNCONFIRMED + dedupe email + cancel + defer restart."""
+    from app.models import MedicationResponseMonitor
+    from app.providers.base import ProviderResult
+    from app.services.scheduler_service import dispatch_event
+    from app.services.monitor_service import process_response_monitors
+    from app.services.security import create_push_action_token
+
+    sent_emails = []
+    sent_pushes = []
+
+    class FakeEmail:
+        provider = "smtp"
+        is_configured = True
+
+        def send_email(self, to_email, subject, body):
+            sent_emails.append({"to": to_email, "subject": subject, "body": body})
+            return ProviderResult(ok=True, status="sent", provider="smtp", message="ok")
+
+    def fake_send_push(*, patient, title, body, url="/patient", tag=None, event_id=None):
+        sent_pushes.append({"patient_id": patient.id, "event_id": event_id, "tag": tag})
+        return {"configured": True, "total_devices": 1, "sent": 1, "expired": 0, "failed": 0, "errors": []}
+
+    monkeypatch.setattr("app.services.notification_service.get_email_provider", lambda: FakeEmail())
+    monkeypatch.setattr("app.services.monitor_service.send_web_push_to_patient", fake_send_push)
+    monkeypatch.setattr("app.services.scheduler_service.send_web_push_to_patient", fake_send_push)
+
+    reg = register_guardian_helper(client, email="guard.mon@example.com")
+    gtoken = reg["access_token"]
+    p = _create_patient(client, gtoken, email="pat.mon@example.com", mobile_number="+919822233344", access_pin="5555")
+    pid = p["patient"]["id"]
+    med = _create_medication(client, gtoken, pid)
+
+    t0 = datetime(2026, 12, 26, 8, 0, 0, tzinfo=timezone.utc)
+
+    with app.app_context():
+        ev = MedicationEvent(
+            patient_id=pid,
+            medication_id=med["id"],
+            schedule_id=med["schedules"][0]["id"],
+            slot_label="morning",
+            scheduled_for_utc=t0,
+            scheduled_local_date="2026-12-26",
+            scheduled_local_time="08:00",
+            status="scheduled",
+        )
+        db.session.add(ev)
+        db.session.commit()
+        ev_id = ev.id
+
+        # 1. Reminder triggered -> creates DB-backed pending response record
+        dispatch_event(ev)
+        mon = MedicationResponseMonitor.query.filter_by(event_id=ev_id).first()
+        assert mon is not None
+        assert mon.state == "awaiting_initial"
+        assert mon.cycle_number == 1
+
+        # Simulate server restart check at T + 10 min (still inside 15-min window)
+        sent_pushes.clear()
+        sent_emails.clear()
+        triggered_at = mon.reminder_triggered_at.replace(tzinfo=timezone.utc) if mon.reminder_triggered_at.tzinfo is None else mon.reminder_triggered_at
+        s_early = process_response_monitors(now=triggered_at + timedelta(minutes=10))
+        assert s_early["followup_pushes"] == 0
+        assert len(sent_pushes) == 0
+
+        # 2. T + 15 min (even after server restart!) -> sends follow-up push, waits another 10 min
+        s_15 = process_response_monitors(now=mon.initial_deadline_utc + timedelta(seconds=1))
+        assert s_15["followup_pushes"] == 1
+        assert len(sent_pushes) == 1
+        db.session.refresh(mon)
+        assert mon.state == "awaiting_followup"
+
+        # 3. T + 20 min (only 5 min into the second 10-min wait) -> still waiting!
+        s_mid = process_response_monitors(now=mon.followup_sent_at + timedelta(minutes=5))
+        assert s_mid["marked_unconfirmed"] == 0
+
+        # 4. T + 25 min -> status becomes UNCONFIRMED (NOT not_taken!) + ONE guardian email!
+        sent_emails.clear()
+        s_25 = process_response_monitors(now=mon.followup_deadline_utc + timedelta(seconds=1))
+        assert s_25["marked_unconfirmed"] == 1
+        db.session.refresh(ev)
+        db.session.refresh(mon)
+        assert ev.status == "unconfirmed"
+        assert mon.state == "expired_unconfirmed"
+        assert len(sent_emails) == 1
+        assert sent_emails[0]["to"] == "guard.mon@example.com"
+        assert "Unconfirmed" in sent_emails[0]["subject"]
+
+        # 5. Repeated ticks / restarts NEVER send duplicate guardian emails
+        sent_emails.clear()
+        s_dup = process_response_monitors(now=mon.followup_deadline_utc + timedelta(minutes=30))
+        assert s_dup["marked_unconfirmed"] == 0
+        assert sent_emails == []
+
+    # 6. Early response cancels monitor; 7. I WILL TAKE restarts timeout cycle when rescheduled fires!
+    with app.app_context():
+        ev_ok = MedicationEvent(
+            patient_id=pid,
+            medication_id=med["id"],
+            schedule_id=med["schedules"][0]["id"],
+            slot_label="afternoon",
+            scheduled_for_utc=t0 + timedelta(hours=5),
+            scheduled_local_date="2026-12-26",
+            scheduled_local_time="13:00",
+            status="scheduled",
+        )
+        db.session.add(ev_ok)
+        db.session.commit()
+        ev_ok_id = ev_ok.id
+        dispatch_event(ev_ok)
+        tok_ok = create_push_action_token(ev_ok_id, pid)
+
+    # Select I WILL TAKE -> pauses monitor
+    r_defer = client.post(f"/api/reminders/events/{ev_ok_id}/push-action", json={"action": "i_will_take", "action_token": tok_ok})
+    assert r_defer.status_code == 200
+    with app.app_context():
+        m_ok = MedicationResponseMonitor.query.filter_by(event_id=ev_ok_id).first()
+        assert m_ok.state == "paused_deferred"
+
+        # Rescheduled reminder fires 10 min later -> restarts fresh cycle_number=2!
+        ev_re = db.session.get(MedicationEvent, ev_ok_id)
+        dispatch_event(ev_re, is_followup=True)
+        db.session.refresh(m_ok)
+        assert m_ok.state == "awaiting_initial"
+        assert m_ok.cycle_number == 2
+
+    # Patient now responds TAKEN before timeout -> cancels monitor completely!
+    r_taken = client.post(f"/api/reminders/events/{ev_ok_id}/push-action", json={"action": "taken", "action_token": tok_ok})
+    assert r_taken.status_code == 200
+    with app.app_context():
+        m_ok = MedicationResponseMonitor.query.filter_by(event_id=ev_ok_id).first()
+        assert m_ok.state == "cancelled_responded"
+        sent_pushes.clear()
+        assert process_response_monitors(now=datetime.now(timezone.utc) + timedelta(hours=2))["followup_pushes"] == 0
+        assert sent_pushes == []
+

@@ -185,6 +185,23 @@ def verify_signed_media_token(token: str, max_age_seconds: int = 300) -> dict | 
         return None
 
 
+# --- Signed action tokens for interactive Web Push buttons (strictly bound to event_id + patient_id) ---
+def create_push_action_token(event_id: str, patient_id: str) -> str:
+    s = URLSafeTimedSerializer(current_app.config["SECRET_KEY"], salt="carebridge-push-action")
+    return s.dumps({"event_id": event_id, "patient_id": patient_id})
+
+
+def verify_push_action_token(token: str, max_age_seconds: int = 86400) -> dict | None:
+    s = URLSafeTimedSerializer(current_app.config["SECRET_KEY"], salt="carebridge-push-action")
+    try:
+        payload = s.loads(token, max_age=max_age_seconds)
+        if not payload.get("event_id") or not payload.get("patient_id"):
+            return None
+        return payload
+    except (BadSignature, SignatureExpired):
+        return None
+
+
 # --- Webhook signature verification ---
 def verify_webhook_signature() -> bool:
     """Verify incoming telephony/SMS webhook signature.

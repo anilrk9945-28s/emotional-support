@@ -94,6 +94,11 @@ class Config:
     VIDEO_PROVIDER_API_KEY = os.getenv("VIDEO_PROVIDER_API_KEY", "")
     VIDEO_PROVIDER_BASE_URL = os.getenv("VIDEO_PROVIDER_BASE_URL", "")
 
+    # Web Push (VAPID) — private key stays strictly server-side
+    VAPID_PUBLIC_KEY = os.getenv("VAPID_PUBLIC_KEY", "")
+    VAPID_PRIVATE_KEY = os.getenv("VAPID_PRIVATE_KEY", "")
+    VAPID_CLAIMS_SUB = os.getenv("VAPID_CLAIMS_SUB", "mailto:admin@carebridge.local")
+
     ENABLE_IN_PROCESS_SCHEDULER = os.getenv("ENABLE_IN_PROCESS_SCHEDULER", "false").lower() == "true"
     SCHEDULER_INTERVAL_SECONDS = int(os.getenv("SCHEDULER_INTERVAL_SECONDS", "30"))
     DEFAULT_RESPONSE_WAIT_MINUTES = int(os.getenv("DEFAULT_RESPONSE_WAIT_MINUTES", "15"))

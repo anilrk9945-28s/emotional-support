@@ -8,6 +8,7 @@ const STATUS_MAP: Record<string, { label: string; cls: string }> = {
   reported_not_taken: { label: "Reported Not Taken", cls: "bg-amber-50 text-amber-800 border-amber-200" },
   deferred: { label: "Remind Later", cls: "bg-indigo-50 text-indigo-800 border-indigo-200" },
   no_response: { label: "No Response", cls: "bg-orange-50 text-orange-800 border-orange-200" },
+  unconfirmed: { label: "Unconfirmed", cls: "bg-orange-100 text-orange-900 border-orange-300" },
   failed_delivery: { label: "Delivery Failed", cls: "bg-rose-50 text-rose-800 border-rose-200" },
   ready: { label: "Ready", cls: "bg-emerald-50 text-emerald-800 border-emerald-200" },
   storyboard_ready: { label: "Slideshow Ready", cls: "bg-teal-50 text-teal-800 border-teal-200" },

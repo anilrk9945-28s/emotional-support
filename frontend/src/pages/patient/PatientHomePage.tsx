@@ -1,4 +1,5 @@
 import React, { useEffect, useState, useCallback } from "react";
+import { useSearchParams } from "react-router-dom";
 import { Volume2, CheckCircle2, XCircle, Clock, Heart } from "lucide-react";
 import { apiRequest } from "../../api/client";
 import { useAuth } from "../../context/AuthContext";
@@ -6,10 +7,13 @@ import { getPatientStrings, getSpeechLang } from "../../i18n/patientStrings";
 import { AuthAudioPlayer } from "../../components/AuthMedia";
 import { MemoryVideoPlayerModal } from "../../components/MemoryVideoPlayerModal";
 import { LoadingSpinner } from "../../components/LoadingSpinner";
+import { PatientPwaPanel } from "../../components/PatientPwaPanel";
 import type { Patient, MedicationEvent, MemoryVideo } from "../../types";
 
 export const PatientHomePage: React.FC = () => {
   const { profile } = useAuth();
+  const [searchParams] = useSearchParams();
+  const focusedEventId = searchParams.get("event");
   const patient = profile as Patient | null;
   const s = getPatientStrings(patient?.preferred_language);
 
@@ -50,16 +54,19 @@ export const PatientHomePage: React.FC = () => {
     try {
       const res = await apiRequest(`/reminders/events/${ev.id}/respond`, {
         method: "POST",
-        body: JSON.stringify({ response_type, defer_minutes: 15 }),
+        body: JSON.stringify({ response_type, defer_minutes: 10 }),
       });
       if (response_type === "taken") {
         setBanner(s.thank_you_taken);
         if (res.memory_video) setCelebrationVideo(res.memory_video);
       } else if (response_type === "not_taken") {
-        setBanner("Thank you for letting us know. Your family will check in warmly.");
+        setBanner("Thank you for letting us know. Your family has been notified.");
       } else {
-        setBanner("Okay! We will gently remind you again in 15 minutes.");
+        setBanner("Okay! We will gently remind you again in 10 minutes.");
       }
+      await load();
+    } catch (err: any) {
+      setBanner(err?.message || "Response already recorded or could not be saved.");
       await load();
     } finally {
       setBusyId(null);
@@ -98,7 +105,11 @@ export const PatientHomePage: React.FC = () => {
           {activeEvents.map((ev) => (
             <div
               key={ev.id}
-              className="rounded-3xl border-2 border-[#176B87]/20 bg-white p-6 shadow-soft space-y-5"
+              className={`rounded-3xl bg-white p-6 shadow-soft space-y-5 ${
+                focusedEventId === ev.id
+                  ? "border-4 border-[#FFB86B] ring-4 ring-[#FFB86B]/30"
+                  : "border-2 border-[#176B87]/20"
+              }`}
             >
               <div>
                 <p className="text-sm font-bold uppercase tracking-wider text-[#176B87]">
@@ -169,6 +180,8 @@ export const PatientHomePage: React.FC = () => {
       )}
 
       <p className="text-center text-xs text-[#536E7A]">{s.reported_note}</p>
+
+      <PatientPwaPanel />
 
       {celebrationVideo && (
         <MemoryVideoPlayerModal video={celebrationVideo} onClose={() => setCelebrationVideo(null)} />

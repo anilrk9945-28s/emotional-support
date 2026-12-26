@@ -1,4 +1,13 @@
-"""Caregiver notification service with deduplication, multi-channel dispatch, and retry logs."""
+"""Caregiver & patient notification service with strict recipient separation.
+
+Routing rules:
+- Patient medication reminders  -> Patient's registered email (`patient.email`), SMS, IVR/voice.
+  NEVER falls back to the guardian's login email. Logs a clear error if `patient.email` is missing.
+- Missed medication alerts      -> Guardian's email (`guardian.user.email`), SMS, dashboard.
+- Patient dose confirmations    -> Guardian's email (`guardian.user.email`), SMS, dashboard.
+- Call failure / SOS alerts     -> Guardian's email (`guardian.user.email`), SMS, dashboard.
+"""
+import logging
 from app.extensions import db
 from app.models import (
     GuardianPatientRelationship,
@@ -8,6 +17,8 @@ from app.models import (
 )
 from app.providers import get_sms_provider, get_email_provider
 from app.services.security import normalize_e164_phone
+
+logger = logging.getLogger("carebridge.notifications")
 
 
 def _create_or_get_log(
@@ -79,6 +90,65 @@ def dispatch_single_notification(log: NotificationLog) -> NotificationLog:
     return log
 
 
+def send_patient_reminder_email(
+    *,
+    patient: Patient,
+    subject: str,
+    body: str,
+    event_id: str | None = None,
+    dedupe_key: str | None = None,
+) -> tuple[NotificationLog, bool]:
+    """Send a medication reminder email strictly to the PATIENT's registered email address.
+
+    NEVER uses or falls back to the guardian's email. If `patient.email` is missing,
+    logs a clear error and records a failed NotificationLog entry.
+    """
+    patient_email = (patient.email or "").strip().lower()
+    if not patient_email:
+        err_msg = (
+            f"Patient email address is missing for patient '{patient.full_name}' "
+            f"(id={patient.id}). Reminder email was NOT sent (never sent to guardian)."
+        )
+        logger.error(err_msg)
+        log, is_new = _create_or_get_log(
+            guardian_id=None,
+            patient_id=patient.id,
+            event_id=event_id,
+            alert_type="patient_reminder_email",
+            channel="email",
+            recipient=None,
+            subject=subject,
+            body=body,
+            dedupe_key=dedupe_key,
+        )
+        if is_new:
+            log.status = "failed"
+            log.provider = "smtp"
+            log.error_message = err_msg
+        return log, False
+
+    log, is_new = _create_or_get_log(
+        guardian_id=None,
+        patient_id=patient.id,
+        event_id=event_id,
+        alert_type="patient_reminder_email",
+        channel="email",
+        recipient=patient_email,
+        subject=subject,
+        body=body,
+        dedupe_key=dedupe_key,
+    )
+    if is_new:
+        dispatch_single_notification(log)
+        logger.info(
+            "Patient reminder email dispatched to %s (patient_id=%s, status=%s)",
+            patient_email,
+            patient.id,
+            log.status,
+        )
+    return log, (log.status in ("sent", "delivered"))
+
+
 def notify_patient_guardians(
     *,
     patient: Patient,
@@ -87,6 +157,7 @@ def notify_patient_guardians(
     body: str,
     event_id: str | None = None,
     dedupe_prefix: str | None = None,
+    channels_override: list[str] | None = None,
 ) -> list[NotificationLog]:
     """Send deduplicated alerts across enabled channels for all guardians linked to a patient."""
     links = GuardianPatientRelationship.query.filter_by(
@@ -95,16 +166,17 @@ def notify_patient_guardians(
     created_logs: list[NotificationLog] = []
 
     for link in links:
-        guardian = Guardian.query.get(link.guardian_id)
+        guardian = db.session.get(Guardian, link.guardian_id)
         if not guardian or not guardian.user:
             continue
 
+        allowed = set(channels_override) if channels_override is not None else None
         channels = []
-        if guardian.notify_dashboard:
+        if guardian.notify_dashboard and (allowed is None or "dashboard" in allowed):
             channels.append(("dashboard", guardian.user.id))
-        if guardian.notify_sms and guardian.user.phone:
+        if guardian.notify_sms and guardian.user.phone and (allowed is None or "sms" in allowed):
             channels.append(("sms", guardian.user.phone))
-        if guardian.notify_email and guardian.user.email:
+        if guardian.notify_email and guardian.user.email and (allowed is None or "email" in allowed):
             channels.append(("email", guardian.user.email))
 
         for channel, recipient in channels:

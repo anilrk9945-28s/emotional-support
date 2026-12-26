@@ -150,6 +150,7 @@ class Patient(TimestampMixin, db.Model):
     memory_videos = db.relationship("MemoryVideo", back_populates="patient", cascade="all, delete-orphan")
     voice_models = db.relationship("VoiceModel", back_populates="patient", cascade="all, delete-orphan")
     voice_samples = db.relationship("VoiceSample", back_populates="patient", cascade="all, delete-orphan")
+    push_subscriptions = db.relationship("PushSubscription", back_populates="patient", cascade="all, delete-orphan")
 
     def set_access_pin(self, pin: str):
         self.access_pin_hash = generate_password_hash(pin)
@@ -785,6 +786,88 @@ class EmergencyContact(TimestampMixin, db.Model):
             "priority_order": self.priority_order,
             "notes": self.notes,
             "created_at": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+# 20. push_subscriptions (strictly bound to patient accounts, supports multiple devices per patient)
+class PushSubscription(TimestampMixin, db.Model):
+    __tablename__ = "push_subscriptions"
+
+    id = db.Column(db.String(36), primary_key=True, default=new_uuid)
+    patient_id = db.Column(db.String(36), db.ForeignKey("patients.id", ondelete="CASCADE"), nullable=False, index=True)
+    endpoint = db.Column(db.Text, nullable=False, unique=True)
+    p256dh = db.Column(db.String(255), nullable=False)
+    auth = db.Column(db.String(255), nullable=False)
+    user_agent = db.Column(db.String(255), nullable=True)
+    is_active = db.Column(db.Boolean, default=True, nullable=False, index=True)
+    last_success_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    last_error = db.Column(db.Text, nullable=True)
+
+    patient = db.relationship("Patient", back_populates="push_subscriptions")
+
+    def to_subscription_info(self) -> dict:
+        return {
+            "endpoint": self.endpoint,
+            "keys": {"p256dh": self.p256dh, "auth": self.auth},
+        }
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "patient_id": self.patient_id,
+            "user_agent": self.user_agent,
+            "is_active": self.is_active,
+            "last_success_at": self.last_success_at.isoformat() if self.last_success_at else None,
+            "last_error": self.last_error,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+# 21. medication_response_monitors (DB-backed restart-safe 15m -> push -> 10m -> UNCONFIRMED workflow)
+class MedicationResponseMonitor(TimestampMixin, db.Model):
+    __tablename__ = "medication_response_monitors"
+
+    id = db.Column(db.String(36), primary_key=True, default=new_uuid)
+    event_id = db.Column(
+        db.String(36),
+        db.ForeignKey("medication_events.id", ondelete="CASCADE"),
+        unique=True,
+        nullable=False,
+        index=True,
+    )
+    patient_id = db.Column(
+        db.String(36),
+        db.ForeignKey("patients.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    # awaiting_initial | awaiting_followup | paused_deferred | cancelled_responded | expired_unconfirmed
+    state = db.Column(db.String(32), default="awaiting_initial", nullable=False, index=True)
+    cycle_number = db.Column(db.Integer, default=1, nullable=False)
+    reminder_triggered_at = db.Column(db.DateTime(timezone=True), nullable=False)
+    initial_deadline_utc = db.Column(db.DateTime(timezone=True), nullable=False, index=True)
+    followup_sent_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    followup_deadline_utc = db.Column(db.DateTime(timezone=True), nullable=True, index=True)
+    resolved_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    guardian_notified_unconfirmed = db.Column(db.Boolean, default=False, nullable=False)
+    last_note = db.Column(db.Text, nullable=True)
+
+    event = db.relationship("MedicationEvent", backref=db.backref("response_monitor", uselist=False, cascade="all, delete-orphan"))
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "event_id": self.event_id,
+            "patient_id": self.patient_id,
+            "state": self.state,
+            "cycle_number": self.cycle_number,
+            "reminder_triggered_at": self.reminder_triggered_at.isoformat() if self.reminder_triggered_at else None,
+            "initial_deadline_utc": self.initial_deadline_utc.isoformat() if self.initial_deadline_utc else None,
+            "followup_sent_at": self.followup_sent_at.isoformat() if self.followup_sent_at else None,
+            "followup_deadline_utc": self.followup_deadline_utc.isoformat() if self.followup_deadline_utc else None,
+            "resolved_at": self.resolved_at.isoformat() if self.resolved_at else None,
+            "guardian_notified_unconfirmed": self.guardian_notified_unconfirmed,
+            "last_note": self.last_note,
         }
 
 
