@@ -26,8 +26,13 @@ class Config:
     JWT_TOKEN_LOCATION = ["headers"]
     JWT_ERROR_MESSAGE_KEY = "error"
 
+    # On Vercel serverless, the repo filesystem is read-only except /tmp
+    _IS_VERCEL = bool(os.getenv("VERCEL"))
     SQLALCHEMY_DATABASE_URI = _normalize_db_url(
-        os.getenv("DATABASE_URL", f"sqlite:///{BASE_DIR / 'carebridge_dev.db'}")
+        os.getenv(
+            "DATABASE_URL",
+            "sqlite:////tmp/carebridge_dev.db" if _IS_VERCEL else f"sqlite:///{BASE_DIR / 'carebridge_dev.db'}",
+        )
     )
     SQLALCHEMY_TRACK_MODIFICATIONS = False
     SQLALCHEMY_ENGINE_OPTIONS = {
@@ -46,10 +51,11 @@ class Config:
         if o.strip()
     ]
 
-    # Private Storage
+    # Private Storage (uses /tmp on Vercel serverless where app filesystem is read-only)
     STORAGE_BACKEND = os.getenv("STORAGE_BACKEND", "local")
     LOCAL_STORAGE_PATH = os.getenv(
-        "LOCAL_STORAGE_PATH", str(BASE_DIR / "private_storage")
+        "LOCAL_STORAGE_PATH",
+        "/tmp/carebridge_storage" if _IS_VERCEL else str(BASE_DIR / "private_storage"),
     )
     FILE_STORAGE_KEY = os.getenv("FILE_STORAGE_KEY", "")
     S3_BUCKET_NAME = os.getenv("S3_BUCKET_NAME", "")
@@ -98,6 +104,9 @@ class Config:
     VAPID_PUBLIC_KEY = os.getenv("VAPID_PUBLIC_KEY", "")
     VAPID_PRIVATE_KEY = os.getenv("VAPID_PRIVATE_KEY", "")
     VAPID_CLAIMS_SUB = os.getenv("VAPID_CLAIMS_SUB", "mailto:admin@carebridge.local")
+
+    # Secret used by Vercel Cron / external cron workers calling /api/internal/scheduler-tick
+    CRON_SECRET = os.getenv("CRON_SECRET", "")
 
     ENABLE_IN_PROCESS_SCHEDULER = os.getenv("ENABLE_IN_PROCESS_SCHEDULER", "false").lower() == "true"
     SCHEDULER_INTERVAL_SECONDS = int(os.getenv("SCHEDULER_INTERVAL_SECONDS", "30"))

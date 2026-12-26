@@ -177,6 +177,29 @@ def trigger_scheduler_tick(guardian):
     return jsonify({"stats": stats}), 200
 
 
+@reminders_bp.route("/internal/scheduler-tick", methods=["GET", "POST"])
+def cron_scheduler_tick():
+    """Secret-protected endpoint for Vercel Cron or external 1-minute cron workers.
+
+    On Vercel serverless, in-memory APScheduler does not run continuously. Trigger this
+    endpoint every 1 minute with header: `Authorization: Bearer <CRON_SECRET>`.
+    """
+    import hmac
+    from flask import current_app
+
+    secret = (current_app.config.get("CRON_SECRET") or "").strip()
+    if not secret:
+        return jsonify({"error": "CRON_SECRET is not configured on the server."}), 503
+
+    auth_header = (request.headers.get("Authorization") or "").strip()
+    expected = f"Bearer {secret}"
+    if not hmac.compare_digest(auth_header, expected):
+        return jsonify({"error": "Unauthorized cron trigger."}), 401
+
+    stats = process_due_and_escalations()
+    return jsonify({"ok": True, "stats": stats}), 200
+
+
 @reminders_bp.route("/monitors", methods=["GET"])
 @jwt_required()
 def list_response_monitors():
