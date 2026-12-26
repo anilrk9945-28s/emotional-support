@@ -9,6 +9,7 @@ from flask import current_app
 ENV_FILE = Path(__file__).resolve().parent.parent.parent / ".env"
 
 ALLOWED_KEYS = {
+    "EMAIL_ENABLED",
     "EMAIL_PROVIDER",
     "EMAIL_API_KEY",
     "EMAIL_FROM_ADDRESS",
@@ -23,17 +24,23 @@ ALLOWED_KEYS = {
     "SMS_PROVIDER_API_SECRET",
     "SMS_SENDER_ID",
     "FAST2SMS_API_KEY",
+    "FAST2SMS_ROUTE",
+    "FAST2SMS_DLT_MESSAGE_ID",
+    "TELEPHONY_ENABLED",
     "TELEPHONY_PROVIDER",
+    "TELEPHONY_ACCOUNT_SID",
     "TELEPHONY_PROVIDER_API_KEY",
     "TELEPHONY_PROVIDER_API_SECRET",
     "TELEPHONY_FROM_NUMBER",
     "TELEPHONY_WEBHOOK_AUTH_TOKEN",
+    "VOICE_ENABLED",
     "VOICE_PROVIDER",
     "VOICE_PROVIDER_API_KEY",
     "VOICE_PROVIDER_BASE_URL",
     "TTS_PROVIDER",
     "TTS_PROVIDER_API_KEY",
     "TTS_DEFAULT_MODEL",
+    "VIDEO_ENABLED",
     "VIDEO_PROVIDER",
     "VIDEO_PROVIDER_API_KEY",
     "VIDEO_PROVIDER_BASE_URL",
@@ -85,7 +92,7 @@ def update_env_and_reload(updates: dict) -> list[str]:
                 current_app.config[k] = int(v)
             except ValueError:
                 pass
-        elif k in ("SMS_ENABLED", "SMTP_USE_TLS"):
+        elif k in ("SMS_ENABLED", "SMTP_USE_TLS", "TELEPHONY_ENABLED", "VOICE_ENABLED", "VIDEO_ENABLED", "EMAIL_ENABLED"):
             current_app.config[k] = v.lower() == "true"
         else:
             current_app.config[k] = v

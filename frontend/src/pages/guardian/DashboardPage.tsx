@@ -89,7 +89,9 @@ export const DashboardPage: React.FC = () => {
   if (!data) return null;
 
   const { stats, integrations } = data;
-  const unconfigured = Object.entries(integrations).filter(([k, v]) => !v.configured && k !== "storage");
+  const unconfigured = Object.entries(integrations).filter(
+    ([k, v]) => !v.configured && k !== "storage" && v.status !== "disabled" && !v.optional
+  );
 
   const statCards = [
     { label: "Registered Patients", value: stats.total_patients, icon: Users, color: "text-[#176B87] bg-[#176B87]/10" },

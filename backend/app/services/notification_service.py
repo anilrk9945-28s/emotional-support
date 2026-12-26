@@ -7,15 +7,18 @@ Routing rules:
 - Patient dose confirmations    -> Guardian's email (`guardian.user.email`), SMS, dashboard.
 - Call failure / SOS alerts     -> Guardian's email (`guardian.user.email`), SMS, dashboard.
 """
+from datetime import datetime, timezone
 import logging
 from app.extensions import db
 from app.models import (
     GuardianPatientRelationship,
     Guardian,
+    MedicationEvent,
     NotificationLog,
     Patient,
 )
 from app.providers import get_sms_provider, get_email_provider
+from app.providers.sms import mask_phone_number
 from app.services.security import normalize_e164_phone
 
 logger = logging.getLogger("carebridge.notifications")
@@ -54,7 +57,10 @@ def _create_or_get_log(
     return log, True
 
 
-def dispatch_single_notification(log: NotificationLog) -> NotificationLog:
+def dispatch_single_notification(
+    log: NotificationLog,
+    dlt_variables: list[str] | str | None = None,
+) -> NotificationLog:
     """Deliver an existing NotificationLog via its channel honestly."""
     if log.channel == "dashboard":
         log.status = "delivered"
@@ -66,11 +72,25 @@ def dispatch_single_notification(log: NotificationLog) -> NotificationLog:
             log.status = "failed"
             log.error_message = "No recipient phone number on file."
             return log
-        res = get_sms_provider().send_sms(normalize_e164_phone(log.recipient), log.body)
+        res = get_sms_provider().send_sms(
+            normalize_e164_phone(log.recipient),
+            log.body,
+            dlt_variables=dlt_variables,
+        )
         log.provider = res.provider
         log.provider_message_id = res.external_id
         log.status = res.status  # sent | unconfigured | failed (NEVER faked delivered)
         log.error_message = None if res.ok else res.message
+        logger.info(
+            "SMS log updated: log_id=%s alert_type=%s to=%s provider=%s status=%s request_id=%s err=%s",
+            log.id,
+            log.alert_type,
+            mask_phone_number(log.recipient),
+            log.provider,
+            log.status,
+            log.provider_message_id,
+            log.error_message,
+        )
         return log
 
     if log.channel == "email":
@@ -147,6 +167,111 @@ def send_patient_reminder_email(
             log.status,
         )
     return log, (log.status in ("sent", "delivered"))
+
+
+def send_patient_reminder_sms(
+    *,
+    patient: Patient,
+    body: str,
+    subject: str = "CareBridge AI – Medicine Reminder SMS",
+    event_id: str | None = None,
+    dedupe_key: str | None = None,
+    alert_type: str = "patient_reminder_sms",
+    dlt_variables: list[str] | str | None = None,
+) -> tuple[NotificationLog, bool]:
+    """Send a medication reminder SMS directly to the PATIENT with deduplicated NotificationLog & request_id tracking.
+
+    NEVER claims status='delivered' on gateway acceptance; only Fast2SMS DLR API can promote to 'delivered'.
+    """
+    mobile = normalize_e164_phone(patient.mobile_number or "")
+    if not mobile:
+        err_msg = (
+            f"Patient mobile number is missing for patient_id={patient.id}. "
+            "Reminder SMS was NOT sent."
+        )
+        logger.error(err_msg)
+        log, is_new = _create_or_get_log(
+            guardian_id=None,
+            patient_id=patient.id,
+            event_id=event_id,
+            alert_type=alert_type,
+            channel="sms",
+            recipient=None,
+            subject=subject,
+            body=body,
+            dedupe_key=dedupe_key,
+        )
+        if is_new:
+            log.status = "failed"
+            log.provider = get_sms_provider().provider
+            log.error_message = err_msg
+        return log, False
+
+    log, is_new = _create_or_get_log(
+        guardian_id=None,
+        patient_id=patient.id,
+        event_id=event_id,
+        alert_type=alert_type,
+        channel="sms",
+        recipient=mobile,
+        subject=subject,
+        body=body,
+        dedupe_key=dedupe_key,
+    )
+    if is_new:
+        dispatch_single_notification(log, dlt_variables=dlt_variables)
+        logger.info(
+            "Patient reminder SMS processed: patient_id=%s to=%s status=%s request_id=%s",
+            patient.id,
+            mask_phone_number(mobile),
+            log.status,
+            log.provider_message_id,
+        )
+    else:
+        logger.info(
+            "Duplicate patient SMS prevented: dedupe_key=%s existing_log_id=%s status=%s",
+            dedupe_key,
+            log.id,
+            log.status,
+        )
+    return log, (log.status in ("sent", "delivered"))
+
+
+def refresh_sms_delivery_status(log: NotificationLog) -> dict:
+    """Poll Fast2SMS Delivery Report API for an SMS NotificationLog and persist real status."""
+    if log.channel != "sms":
+        return {"ok": False, "status": log.status, "message": "Delivery report is only available for SMS notifications."}
+    if not log.provider_message_id:
+        return {
+            "ok": False,
+            "status": log.status,
+            "message": "No Fast2SMS request_id stored for this SMS (it may have failed or been unconfigured before submission).",
+        }
+
+    res = get_sms_provider().fetch_delivery_report(log.provider_message_id)
+    if res.ok and res.status in ("queued", "sent", "delivered", "failed"):
+        log.status = res.status
+        failure_reason = (res.data or {}).get("failure_reason")
+        if res.status == "failed":
+            log.error_message = failure_reason or res.message
+        elif res.status == "delivered":
+            log.error_message = None
+            if log.event_id:
+                ev = db.session.get(MedicationEvent, log.event_id)
+                if ev and not ev.delivered_at:
+                    ev.delivered_at = datetime.now(timezone.utc)
+                    if ev.status == "sent":
+                        ev.status = "delivered"
+        db.session.commit()
+    return {
+        "ok": res.ok,
+        "status": log.status,
+        "provider": res.provider,
+        "request_id": log.provider_message_id,
+        "message": res.message,
+        "data": res.data,
+        "notification": log.to_dict(),
+    }
 
 
 def notify_patient_guardians(

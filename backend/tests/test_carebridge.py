@@ -990,3 +990,407 @@ def test_automatic_response_monitoring_15m_10m_unconfirmed_and_restart(client, a
         assert process_response_monitors(now=datetime.now(timezone.utc) + timedelta(hours=2))["followup_pushes"] == 0
         assert sent_pushes == []
 
+
+def test_integrations_4_states_twilio_elevenlabs_video_non_destructive(client, app, monkeypatch):
+    from types import SimpleNamespace
+    from app.providers import _VERIFICATION_CACHE
+
+    _VERIFICATION_CACHE.clear()
+    reg = register_guardian_helper(client, email="guard.int@example.com")
+    gtoken = reg["access_token"]
+
+    # 1. Missing creds -> needs_credentials
+    app.config["TELEPHONY_ENABLED"] = True
+    app.config["TELEPHONY_ACCOUNT_SID"] = ""
+    app.config["TELEPHONY_PROVIDER_API_KEY"] = ""
+    app.config["TELEPHONY_PROVIDER_API_SECRET"] = ""
+    app.config["TELEPHONY_FROM_NUMBER"] = ""
+    app.config["VOICE_ENABLED"] = True
+    app.config["VOICE_PROVIDER_API_KEY"] = ""
+    app.config["VIDEO_ENABLED"] = True
+    app.config["VIDEO_PROVIDER"] = "local_slideshow"
+    app.config["VIDEO_PROVIDER_API_KEY"] = ""
+
+    st = client.get("/api/guardians/integrations", headers=auth_headers(gtoken)).get_json()["integrations"]
+    assert st["telephony_ivr"]["status"] == "needs_credentials"
+    assert st["voice_cloning"]["status"] == "needs_credentials"
+    assert st["video_generation"]["status"] in ("needs_credentials", "connection_failed")
+
+    # 2. Disabled flags -> disabled
+    app.config["TELEPHONY_ENABLED"] = False
+    app.config["VOICE_ENABLED"] = False
+    app.config["VIDEO_ENABLED"] = False
+    st_dis = client.get("/api/guardians/integrations", headers=auth_headers(gtoken)).get_json()["integrations"]
+    assert st_dis["telephony_ivr"]["status"] == "disabled"
+    assert st_dis["voice_cloning"]["status"] == "disabled"
+    assert st_dis["video_generation"]["status"] == "disabled"
+
+    # 3. Twilio API Key SID (SK...) requires TELEPHONY_ACCOUNT_SID (AC...), NEVER shows Connected before test!
+    app.config["TELEPHONY_ENABLED"] = True
+    app.config["TELEPHONY_PROVIDER_API_KEY"] = "SK1234567890"
+    app.config["TELEPHONY_PROVIDER_API_SECRET"] = "secret123"
+    app.config["TELEPHONY_FROM_NUMBER"] = "+15551234567"
+    app.config["TELEPHONY_ACCOUNT_SID"] = ""
+    st_no_ac = client.get("/api/guardians/integrations", headers=auth_headers(gtoken)).get_json()["integrations"]
+    assert st_no_ac["telephony_ivr"]["status"] == "needs_credentials"
+    assert "TELEPHONY_ACCOUNT_SID" in st_no_ac["telephony_ivr"]["required_env"]
+
+    # Provide AC... Account SID -> STILL not "connected" until actually tested!
+    app.config["TELEPHONY_ACCOUNT_SID"] = "AC1234567890"
+    st_untested = client.get("/api/guardians/integrations", headers=auth_headers(gtoken)).get_json()["integrations"]
+    assert st_untested["telephony_ivr"]["status"] != "connected"
+    assert st_untested["telephony_ivr"]["tested"] is False
+
+    # 4. Non-destructive GET verification for Twilio (mocked HTTP 200 -> connected, 401 -> connection_failed)
+    called_methods = []
+
+    def fake_get(url, auth=None, headers=None, timeout=15):
+        called_methods.append(("GET", url))
+        if "twilio.com" in url:
+            if auth == ("SK1234567890", "bad"):
+                return SimpleNamespace(status_code=401, json=lambda: {})
+            return SimpleNamespace(status_code=200, json=lambda: {"sid": "AC1234567890", "status": "active"})
+        if "elevenlabs.io" in url:
+            if headers.get("xi-api-key") == "sk_valid":
+                return SimpleNamespace(status_code=200, json=lambda: {})
+            return SimpleNamespace(status_code=401, json=lambda: {})
+        return SimpleNamespace(status_code=404, json=lambda: {})
+
+    monkeypatch.setattr("app.providers.telephony.requests.get", fake_get)
+    monkeypatch.setattr("app.providers.voice.requests.get", fake_get)
+
+    # Bad Twilio secret -> connection_failed
+    app.config["TELEPHONY_PROVIDER_API_SECRET"] = "bad"
+    r_bad = client.post("/api/guardians/integrations/verify/telephony_ivr", headers=auth_headers(gtoken))
+    assert r_bad.status_code == 400
+    assert r_bad.get_json()["status"] == "connection_failed"
+
+    # Good Twilio API key -> connected (and ONLY GET called, NEVER POST /Calls.json!)
+    app.config["TELEPHONY_PROVIDER_API_SECRET"] = "secret123"
+    r_ok = client.post("/api/guardians/integrations/verify/telephony_ivr", headers=auth_headers(gtoken))
+    assert r_ok.status_code == 200
+    assert r_ok.get_json()["status"] == "connected"
+    assert all(m == "GET" and "Calls.json" not in u for m, u in called_methods)
+
+    # ElevenLabs key verification
+    app.config["VOICE_ENABLED"] = True
+    app.config["VOICE_PROVIDER_API_KEY"] = "sk_valid"
+    r_el = client.post("/api/guardians/integrations/verify/voice_cloning", headers=auth_headers(gtoken))
+    assert r_el.status_code == 200
+    assert r_el.get_json()["status"] == "connected"
+    assert "sk_valid" not in r_el.data.decode("utf-8")
+
+    # Video on Vercel honestly reports FFmpeg unavailable
+    app.config["VIDEO_ENABLED"] = True
+    monkeypatch.setenv("VERCEL", "1")
+    r_vid = client.post("/api/guardians/integrations/verify/video_generation", headers=auth_headers(gtoken))
+    assert r_vid.status_code == 400
+    assert "vercel" in r_vid.get_json()["message"].lower()
+
+
+def test_fast2sms_normalization_routes_dlr_and_no_fake_connected(client, app, monkeypatch, caplog):
+    import logging
+    from types import SimpleNamespace
+    import requests
+    from app.providers import _VERIFICATION_CACHE
+    from app.providers.sms import SMSProviderAdapter, normalize_indian_mobile, mask_phone_number
+    from app.services.scheduler_service import dispatch_event
+    from app.services.monitor_service import process_response_monitors
+
+    _VERIFICATION_CACHE.clear()
+    caplog.set_level(logging.INFO)
+
+    # 1. Indian mobile number normalization & masking
+    assert normalize_indian_mobile("9876543210") == ("9876543210", None)
+    assert normalize_indian_mobile("09876543210") == ("9876543210", None)
+    assert normalize_indian_mobile("919876543210") == ("9876543210", None)
+    assert normalize_indian_mobile("+91 98765-43210") == ("9876543210", None)
+    assert normalize_indian_mobile("00919876543210") == ("9876543210", None)
+    assert normalize_indian_mobile("12345")[0] is None
+    assert normalize_indian_mobile("5876543210")[0] is None  # Indian mobile must start with 6-9
+    assert normalize_indian_mobile("91987654321099")[0] is None
+    assert mask_phone_number("+919876543210") == "********3210"
+
+    # 2. DLT validation (NEVER auto-switches to 'q', rejects 19-digit template ID!)
+    dlt_no_sender = SMSProviderAdapter(
+        provider="fast2sms", api_key="", fast2sms_api_key="SECRET_KEY_TEST_999",
+        fast2sms_route="dlt", sender_id="", fast2sms_dlt_message_id="12345",
+    )
+    ok_dlt, err_dlt = dlt_no_sender.validate_fast2sms_config()
+    assert not ok_dlt and "SMS_SENDER_ID" in err_dlt
+
+    dlt_19digit = SMSProviderAdapter(
+        provider="fast2sms", api_key="", fast2sms_api_key="SECRET_KEY_TEST_999",
+        fast2sms_route="dlt", sender_id="CAREBR", fast2sms_dlt_message_id="1707169999999999999",
+    )
+    ok_19, err_19 = dlt_19digit.validate_fast2sms_config()
+    assert not ok_19 and "19-digit" in err_19
+
+    # 3. Quick SMS (route=q) + DLT SMS (route=dlt) payload checks + timeout/HTTP 400
+    captured_posts = []
+
+    def fake_post(url, headers=None, json=None, timeout=20):
+        captured_posts.append({"url": url, "headers": headers, "json": json})
+        if json.get("message") == "FORCE_400":
+            return SimpleNamespace(
+                status_code=400,
+                text='{"return":false,"message":"You need to complete one transaction of 100 INR or more before using API route."}',
+                json=lambda: {
+                    "return": False,
+                    "status_code": 412,
+                    "message": "You need to complete one transaction of 100 INR or more before using API route.",
+                },
+            )
+        if json.get("message") == "FORCE_TIMEOUT":
+            raise requests.Timeout("timed out")
+        return SimpleNamespace(
+            status_code=200,
+            text='{"return":true,"request_id":"req_abc123","message":["SMS sent successfully."]}',
+            json=lambda: {
+                "return": True,
+                "request_id": "req_abc123",
+                "message": ["SMS sent successfully."],
+            },
+        )
+
+    monkeypatch.setattr("app.providers.sms.requests.post", fake_post)
+
+    # Quick SMS accepted -> status MUST be 'sent' (NOT 'delivered'!)
+    quick = SMSProviderAdapter(
+        provider="fast2sms", api_key="", fast2sms_api_key="SECRET_KEY_TEST_999", fast2sms_route="q",
+    )
+    r_q = quick.send_sms("+919876543210", "Time for morning medicine")
+    assert r_q.ok is True
+    assert r_q.status == "sent"
+    assert r_q.external_id == "req_abc123"
+    assert captured_posts[-1]["url"] == "https://www.fast2sms.com/dev/bulkV2"
+    assert captured_posts[-1]["headers"]["authorization"] == "SECRET_KEY_TEST_999"
+    assert captured_posts[-1]["json"]["route"] == "q"
+    assert captured_posts[-1]["json"]["numbers"] == "9876543210"
+
+    # DLT SMS passes exact sender_id, short message ID, and pipe-ordered variables_values
+    dlt_ok = SMSProviderAdapter(
+        provider="fast2sms", api_key="", fast2sms_api_key="SECRET_KEY_TEST_999",
+        fast2sms_route="dlt", sender_id="CAREBR", fast2sms_dlt_message_id="10042",
+    )
+    r_dlt = dlt_ok.send_sms("+919876543210", "ignored", dlt_variables=["Amma", "Metformin", "08:00"])
+    assert r_dlt.ok is True
+    assert r_dlt.status == "sent"
+    assert captured_posts[-1]["json"]["route"] == "dlt"
+    assert captured_posts[-1]["json"]["sender_id"] == "CAREBR"
+    assert captured_posts[-1]["json"]["message"] == "10042"
+    assert captured_posts[-1]["json"]["variables_values"] == "Amma|Metformin|08:00"
+
+    # Timeout handled cleanly
+    r_to = quick.send_sms("9876543210", "FORCE_TIMEOUT")
+    assert r_to.ok is False and r_to.status == "failed" and "timed out" in r_to.message.lower()
+
+    # 4. Delivery Report API distinguishes QUEUED, SENT, DELIVERED, FAILED
+    dlr_mode = {"status": "Delivered", "reason": None}
+
+    def fake_dlr_get(url, headers=None, timeout=15):
+        assert "/dev/dlr/req_abc123" in url
+        assert headers["authorization"] == "SECRET_KEY_TEST_999"
+        return SimpleNamespace(
+            status_code=200,
+            text="{}",
+            json=lambda: {
+                "return": True,
+                "data": [{
+                    "number": "9876543210",
+                    "status": dlr_mode["status"],
+                    "reason": dlr_mode["reason"],
+                    "delivery_time": "2026-12-26 18:15:00",
+                }],
+            },
+        )
+
+    monkeypatch.setattr("app.providers.sms.requests.get", fake_dlr_get)
+    assert quick.fetch_delivery_report("req_abc123").status == "delivered"
+    dlr_mode.update({"status": "Queued", "reason": None})
+    assert quick.fetch_delivery_report("req_abc123").status == "queued"
+    dlr_mode.update({"status": "Failed", "reason": "DND_REJECTED"})
+    failed_dlr = quick.fetch_delivery_report("req_abc123")
+    assert failed_dlr.status == "failed" and "DND_REJECTED" in failed_dlr.message
+    dlr_mode.update({"status": "Delivered", "reason": None})
+
+    # 5. End-to-end manual test endpoint, patient SMS log, dedupe, and DLR update
+    app.config["SMS_ENABLED"] = True
+    app.config["SMS_PROVIDER"] = "fast2sms"
+    app.config["FAST2SMS_API_KEY"] = "SECRET_KEY_TEST_999"
+    app.config["FAST2SMS_ROUTE"] = "q"
+    app.config["SMS_SENDER_ID"] = ""
+    app.config["FAST2SMS_DLT_MESSAGE_ID"] = ""
+
+    reg = register_guardian_helper(client, email="guard.sms@example.com")
+    gtoken = reg["access_token"]
+
+    # HTTP 400 from Fast2SMS -> returns real error AND marks integration connection_failed (NEVER connected!)
+    r_400 = client.post(
+        "/api/guardians/integrations/test/sms",
+        json={"to": "+919876543210", "message": "FORCE_400"},
+        headers=auth_headers(gtoken),
+    )
+    assert r_400.status_code == 400
+    body_400 = r_400.get_json()
+    assert "100 INR" in body_400["failure_reason"]
+    assert body_400["http_status"] == 400
+    assert body_400["integrations"]["sms"]["status"] == "connection_failed"
+    assert "SECRET_KEY_TEST_999" not in r_400.data.decode("utf-8")
+
+    # Accepted test SMS -> status is 'sent' (NOT 'delivered'), request_id saved, DLR upgrades to 'delivered'
+    r_test = client.post(
+        "/api/guardians/integrations/test/sms",
+        json={"to": "+919876543210", "message": "CareBridge Test"},
+        headers=auth_headers(gtoken),
+    )
+    assert r_test.status_code == 200
+    body_ok = r_test.get_json()
+    assert body_ok["status"] == "sent"
+    assert body_ok["request_id"] == "req_abc123"
+    log_id = body_ok["notification_log_id"]
+
+    r_dlr = client.post(f"/api/notifications/{log_id}/check-delivery", headers=auth_headers(gtoken))
+    assert r_dlr.status_code == 200
+    assert r_dlr.get_json()["status"] == "delivered"
+
+    # 6. Patient scheduled reminder creates deduplicated NotificationLog + request_id + follow-up SMS
+    p = _create_patient(
+        client, gtoken, full_name="SMS Patient", email="smspat@example.com",
+        mobile_number="+919822233344", device_type="keypad",
+    )
+    pid = p["patient"]["id"]
+    med = _create_medication(client, gtoken, pid)
+    with app.app_context():
+        ev = MedicationEvent(
+            patient_id=pid,
+            medication_id=med["id"],
+            schedule_id=med["schedules"][0]["id"],
+            slot_label="morning",
+            scheduled_for_utc=datetime.now(timezone.utc),
+            scheduled_local_date=date.today().isoformat(),
+            scheduled_local_time="08:00",
+            status="scheduled",
+        )
+        db.session.add(ev)
+        db.session.commit()
+        ev_id = ev.id
+
+        dispatch_event(ev)
+        sms_logs = NotificationLog.query.filter_by(event_id=ev_id, alert_type="patient_reminder_sms").all()
+        assert len(sms_logs) == 1
+        assert sms_logs[0].provider_message_id == "req_abc123"
+        assert sms_logs[0].status == "sent"
+
+        # Calling dispatch_event again with same retry_count does NOT create duplicate SMS log!
+        dispatch_event(ev)
+        assert NotificationLog.query.filter_by(event_id=ev_id, alert_type="patient_reminder_sms").count() == 1
+
+        # 15-min timeout monitor triggers follow-up SMS
+        process_response_monitors(now=datetime.now(timezone.utc) + timedelta(minutes=16))
+        assert NotificationLog.query.filter_by(event_id=ev_id, alert_type="patient_followup_sms").count() == 1
+
+    # Ensure guardian /notifications endpoint exposes patient SMS log with request_id
+    listed = client.get("/api/notifications?channel=sms", headers=auth_headers(gtoken)).get_json()["notifications"]
+    assert any(n["alert_type"] == "patient_reminder_sms" and n["provider_message_id"] == "req_abc123" for n in listed)
+
+    # Confirm API key NEVER leaked into logs!
+    assert "SECRET_KEY_TEST_999" not in caplog.text
+
+
+def test_production_config_validation_email_disabled_and_smtp_auth_errors(client, app, monkeypatch):
+    import smtplib
+    from app.config import validate_production_config
+    from app.providers.email import EmailProviderAdapter
+    from app.services.scheduler_service import dispatch_event
+
+    # 1. Production config validation catches weak secrets, identical secrets, SQLite on Vercel, localhost URLs
+    monkeypatch.setenv("VERCEL", "1")
+    errs, warns = validate_production_config({
+        "SECRET_KEY": "dev-only-secret-change-in-production",
+        "JWT_SECRET_KEY": "dev-only-secret-change-in-production",
+        "WEBHOOK_SIGNING_SECRET": "",
+        "CRON_SECRET": "",
+        "SQLALCHEMY_DATABASE_URI": "sqlite:////tmp/carebridge_dev.db",
+        "CORS_ORIGINS": ["http://localhost:5173"],
+        "PUBLIC_FRONTEND_URL": "http://localhost:5173",
+        "PUBLIC_BACKEND_URL": "http://localhost:5000",
+    })
+    assert any("SECRET_KEY" in e for e in errs)
+    assert any("distinct" in e for e in errs)
+    assert any("SQLite" in e or "PostgreSQL" in e for e in errs)
+    assert any("CRON_SECRET" in w for w in warns)
+    assert any("CORS_ORIGINS" in w for w in warns)
+
+    # Valid production config passes with zero errors and zero warnings
+    monkeypatch.delenv("VERCEL", raising=False)
+    ok_errs, ok_warns = validate_production_config({
+        "SECRET_KEY": "A" * 48,
+        "JWT_SECRET_KEY": "B" * 48,
+        "WEBHOOK_SIGNING_SECRET": "C" * 32,
+        "CRON_SECRET": "D" * 32,
+        "SQLALCHEMY_DATABASE_URI": "postgresql://user:pass@db.example.com:5432/carebridge",
+        "CORS_ORIGINS": ["https://carebridge.vercel.app"],
+        "PUBLIC_FRONTEND_URL": "https://carebridge.vercel.app",
+        "PUBLIC_BACKEND_URL": "https://carebridge.vercel.app",
+    })
+    assert ok_errs == [] and ok_warns == []
+
+    # 2. EMAIL_ENABLED=false returns disabled honestly
+    em_dis = EmailProviderAdapter(
+        provider="smtp", api_key="", from_address="sender@example.com",
+        smtp_host="smtp.gmail.com", smtp_port=587,
+        smtp_username="sender@example.com", smtp_password="supersecretpassword",
+        enabled=False,
+    )
+    r_dis = em_dis.send_email("pat@example.com", "Test", "Body")
+    assert r_dis.ok is False and r_dis.status == "disabled"
+
+    # 3. Invalid recipient email rejected before SMTP connect
+    em_on = EmailProviderAdapter(
+        provider="smtp", api_key="", from_address="sender@example.com",
+        smtp_host="smtp.gmail.com", smtp_port=587,
+        smtp_username="sender@example.com", smtp_password="supersecretpassword",
+        enabled=True,
+    )
+    r_inv = em_on.send_email("not-an-email", "Test", "Body")
+    assert r_inv.ok is False and r_inv.status == "failed"
+
+    # 4. SMTPAuthenticationError returns clear Gmail App Password message and NEVER leaks password
+    class AuthFailSMTP:
+        def __init__(self, host, port, timeout=15): pass
+        def __enter__(self): return self
+        def __exit__(self, *args): return False
+        def ehlo(self): pass
+        def starttls(self): pass
+        def login(self, u, p): raise smtplib.SMTPAuthenticationError(535, b"Bad credentials")
+
+    monkeypatch.setattr("app.providers.email.smtplib.SMTP", AuthFailSMTP)
+    r_auth = em_on.send_email("pat@example.com", "Test", "Body")
+    assert r_auth.ok is False and "App Password" in r_auth.message
+    assert "supersecretpassword" not in r_auth.message
+
+    # 5. TELEPHONY_ENABLED=false skips IVR call & avoids noisy TelephonyCallLog rows
+    from app.models import TelephonyCallLog
+    app.config["TELEPHONY_ENABLED"] = False
+    app.config["VOICE_ENABLED"] = False
+    app.config["SMS_ENABLED"] = False
+    reg = register_guardian_helper(client, email="guard.teloff@example.com")
+    gtoken = reg["access_token"]
+    p = _create_patient(client, gtoken, full_name="Keypad Test", email="kp@example.com", mobile_number="+919833344455", device_type="keypad")
+    pid = p["patient"]["id"]
+    med = _create_medication(client, gtoken, pid)
+    with app.app_context():
+        ev = MedicationEvent(
+            patient_id=pid, medication_id=med["id"], schedule_id=med["schedules"][0]["id"],
+            slot_label="morning", scheduled_for_utc=datetime.now(timezone.utc),
+            scheduled_local_date=date.today().isoformat(), scheduled_local_time="08:00", status="scheduled",
+        )
+        db.session.add(ev)
+        db.session.commit()
+        dispatch_event(ev)
+        assert TelephonyCallLog.query.filter_by(event_id=ev.id).count() == 0
+        assert "TELEPHONY_ENABLED=false" in (ev.delivery_detail or "")
+
+
+

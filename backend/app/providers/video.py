@@ -8,6 +8,7 @@ Supports:
    guardian messages, subtitles, and optional family voice narration — without
    claiming an MP4 file was rendered by an external AI model!
 """
+import os
 import shutil
 import subprocess
 import tempfile
@@ -17,10 +18,15 @@ from app.providers.base import ProviderResult
 
 
 class VideoProviderAdapter:
-    def __init__(self, provider: str, api_key: str, base_url: str = ""):
+    def __init__(self, provider: str, api_key: str, base_url: str = "", enabled: bool = True):
         self.provider = (provider or "local_slideshow").lower()
         self.api_key = (api_key or "").strip()
         self.base_url = (base_url or "").rstrip("/")
+        self.enabled = bool(enabled)
+
+    @property
+    def is_vercel(self) -> bool:
+        return bool(os.getenv("VERCEL"))
 
     @property
     def ffmpeg_available(self) -> bool:
@@ -29,6 +35,75 @@ class VideoProviderAdapter:
     @property
     def is_external_configured(self) -> bool:
         return self.provider not in ("local_slideshow", "local") and bool(self.api_key)
+
+    @property
+    def is_configured(self) -> bool:
+        return self.enabled and (self.is_external_configured or self.ffmpeg_available)
+
+    def verify_connection(self) -> ProviderResult:
+        """Check local FFmpeg availability or external video provider setup honestly."""
+        if not self.enabled:
+            return ProviderResult(
+                ok=False,
+                status="disabled",
+                provider=self.provider,
+                message="Server-side video rendering is disabled (VIDEO_ENABLED=false). Browser storyboard playback remains available.",
+            )
+        if self.is_external_configured:
+            if not self.base_url:
+                return ProviderResult(
+                    ok=False,
+                    status="needs_credentials",
+                    provider=self.provider,
+                    message="Set VIDEO_PROVIDER_BASE_URL alongside VIDEO_PROVIDER_API_KEY for your external video API.",
+                )
+            return ProviderResult(
+                ok=False,
+                status="connection_failed",
+                provider=self.provider,
+                message=(
+                    f"External video provider '{self.provider}' requires vendor-specific API endpoint mapping in "
+                    "backend/app/providers/video.py. Browser storyboard & WebM export continue working."
+                ),
+            )
+        if self.ffmpeg_available:
+            try:
+                proc = subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True, timeout=10)
+                first_line = (proc.stdout or "").splitlines()[0] if proc.stdout else "FFmpeg detected"
+                if proc.returncode == 0:
+                    return ProviderResult(
+                        ok=True,
+                        status="connected",
+                        provider="local_ffmpeg",
+                        message=f"Local FFmpeg verified ({first_line[:90]}).",
+                    )
+            except Exception as exc:
+                return ProviderResult(
+                    ok=False,
+                    status="connection_failed",
+                    provider="local_ffmpeg",
+                    message=f"FFmpeg binary found but failed to execute: {exc}",
+                )
+        if self.is_vercel:
+            return ProviderResult(
+                ok=False,
+                status="needs_credentials",
+                provider=self.provider,
+                message=(
+                    "FFmpeg is NOT available on Vercel serverless. Server-side MP4 rendering requires an external "
+                    "video provider (VIDEO_PROVIDER + VIDEO_PROVIDER_API_KEY + VIDEO_PROVIDER_BASE_URL). "
+                    "Interactive browser storyboard & downloadable .webm export still work!"
+                ),
+            )
+        return ProviderResult(
+            ok=False,
+            status="needs_credentials",
+            provider=self.provider,
+            message=(
+                "FFmpeg is not installed on this machine. Install FFmpeg for local MP4 rendering, or configure "
+                "VIDEO_PROVIDER_API_KEY for cloud rendering. Interactive browser storyboard & .webm export still work!"
+            ),
+        )
 
     def render_memory_video(
         self,

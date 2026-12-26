@@ -10,6 +10,8 @@ export const NotificationsPage: React.FC = () => {
   const [notifications, setNotifications] = useState<NotificationLog[]>([]);
   const [calls, setCalls] = useState<TelephonyCallLog[]>([]);
   const [loading, setLoading] = useState(true);
+  const [checkingId, setCheckingId] = useState<string | null>(null);
+  const [dlrMsg, setDlrMsg] = useState<string | null>(null);
 
   const load = async () => {
     try {
@@ -38,6 +40,20 @@ export const NotificationsPage: React.FC = () => {
     await load();
   };
 
+  const checkDelivery = async (id: string) => {
+    setCheckingId(id);
+    setDlrMsg(null);
+    try {
+      const res = await apiRequest<{ message: string }>(`/notifications/${id}/check-delivery`, { method: "POST" });
+      setDlrMsg(res.message);
+      await load();
+    } catch (e: any) {
+      setDlrMsg(e.message);
+    } finally {
+      setCheckingId(null);
+    }
+  };
+
   if (loading) return <LoadingSpinner />;
 
   return (
@@ -63,6 +79,12 @@ export const NotificationsPage: React.FC = () => {
         </button>
       </div>
 
+      {dlrMsg && (
+        <div className="rounded-xl border border-[#176B87]/20 bg-[#F5FAFC] px-4 py-2.5 text-xs text-[#18323D]">
+          {dlrMsg}
+        </div>
+      )}
+
       {tab === "alerts" ? (
         notifications.length === 0 ? (
           <div className="glass-card rounded-2xl p-8 text-center text-sm text-[#536E7A]">No notifications logged yet.</div>
@@ -79,6 +101,15 @@ export const NotificationsPage: React.FC = () => {
                   </div>
                   <div className="flex items-center gap-2">
                     <StatusBadge status={n.status} />
+                    {n.channel === "sms" && n.provider === "fast2sms" && n.provider_message_id && (
+                      <button
+                        onClick={() => checkDelivery(n.id)}
+                        disabled={checkingId === n.id}
+                        className="cb-btn-secondary py-1 px-2.5 text-xs"
+                      >
+                        <RefreshCw className="h-3 w-3" /> {checkingId === n.id ? "Checking..." : "Check DLR"}
+                      </button>
+                    )}
                     {(n.status === "failed" || n.status === "unconfigured") && (
                       <button onClick={() => retry(n.id)} className="cb-btn-secondary py-1 px-2.5 text-xs">
                         <RefreshCw className="h-3 w-3" /> Retry
@@ -87,6 +118,11 @@ export const NotificationsPage: React.FC = () => {
                   </div>
                 </div>
                 <p className="whitespace-pre-line text-sm text-[#536E7A]">{n.body}</p>
+                {n.channel === "sms" && n.provider_message_id && (
+                  <p className="text-[11px] text-[#536E7A]">
+                    Fast2SMS request_id: <code className="rounded bg-slate-100 px-1.5 py-0.5">{n.provider_message_id}</code>
+                  </p>
+                )}
                 {n.error_message && (
                   <p className="rounded-lg bg-amber-50 px-3 py-1.5 text-xs text-amber-800">{n.error_message}</p>
                 )}

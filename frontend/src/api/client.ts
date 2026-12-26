@@ -1,4 +1,5 @@
-const API_BASE = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/$/, "") + "/api";
+const RAW_API_ORIGIN = (import.meta.env.VITE_API_BASE_URL || "").trim().replace(/\/+$/, "");
+const API_BASE = RAW_API_ORIGIN.endsWith("/api") ? RAW_API_ORIGIN : `${RAW_API_ORIGIN}/api`;
 
 const ACCESS_KEY = "cb_access_token";
 const REFRESH_KEY = "cb_refresh_token";

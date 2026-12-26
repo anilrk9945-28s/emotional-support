@@ -11,15 +11,73 @@ from app.providers.base import ProviderResult
 
 
 class VoiceProviderAdapter:
-    def __init__(self, provider: str, api_key: str, base_url: str, default_tts_model: str):
+    def __init__(
+        self,
+        provider: str,
+        api_key: str,
+        base_url: str,
+        default_tts_model: str,
+        enabled: bool = True,
+    ):
         self.provider = (provider or "elevenlabs").lower()
         self.api_key = (api_key or "").strip()
         self.base_url = (base_url or "https://api.elevenlabs.io/v1").rstrip("/")
         self.default_tts_model = default_tts_model or "eleven_multilingual_v2"
+        self.enabled = bool(enabled)
 
     @property
     def is_configured(self) -> bool:
-        return bool(self.api_key)
+        return self.enabled and bool(self.api_key)
+
+    def verify_connection(self) -> ProviderResult:
+        """NON-destructive ElevenLabs API key verification — NEVER clones or generates audio."""
+        if not self.enabled:
+            return ProviderResult(
+                ok=False,
+                status="disabled",
+                provider=self.provider,
+                message="Voice Cloning (ElevenLabs) is disabled (VOICE_ENABLED=false).",
+            )
+        if not self.api_key:
+            return ProviderResult(
+                ok=False,
+                status="needs_credentials",
+                provider=self.provider,
+                message="Missing VOICE_PROVIDER_API_KEY in backend .env.",
+            )
+        if self.provider == "elevenlabs":
+            try:
+                resp = requests.get(
+                    f"{self.base_url}/user",
+                    headers={"xi-api-key": self.api_key},
+                    timeout=15,
+                )
+                if resp.status_code == 200:
+                    return ProviderResult(
+                        ok=True,
+                        status="connected",
+                        provider=self.provider,
+                        message="ElevenLabs API key verified successfully! (No voice was cloned or generated.)",
+                    )
+                return ProviderResult(
+                    ok=False,
+                    status="connection_failed",
+                    provider=self.provider,
+                    message=f"ElevenLabs rejected the API key (HTTP {resp.status_code}). Check VOICE_PROVIDER_API_KEY.",
+                )
+            except requests.RequestException as exc:
+                return ProviderResult(
+                    ok=False,
+                    status="connection_failed",
+                    provider=self.provider,
+                    message=f"Could not reach ElevenLabs API: {exc}",
+                )
+        return ProviderResult(
+            ok=False,
+            status="needs_credentials",
+            provider=self.provider,
+            message=f"Unsupported VOICE_PROVIDER '{self.provider}'.",
+        )
 
     def clone_voice(
         self,

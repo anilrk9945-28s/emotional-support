@@ -26,7 +26,11 @@ from app.providers import (
     get_voice_provider,
     get_storage,
 )
-from app.services.notification_service import notify_patient_guardians, send_patient_reminder_email
+from app.services.notification_service import (
+    notify_patient_guardians,
+    send_patient_reminder_email,
+    send_patient_reminder_sms,
+)
 from app.services.push_service import send_web_push_to_patient
 from app.services.monitor_service import start_or_restart_monitor, process_response_monitors
 from app.services.security import normalize_e164_phone
@@ -216,47 +220,61 @@ def dispatch_event(event: MedicationEvent, is_followup: bool = False) -> Medicat
     normalized_mobile = normalize_e164_phone(patient.mobile_number)
 
     if want_ivr:
-        call_res = get_telephony_provider().place_outbound_call(normalized_mobile, event.id)
-        call_log = TelephonyCallLog(
-            patient_id=patient.id,
-            event_id=event.id,
-            direction="outbound",
-            to_number=normalized_mobile,
-            provider=call_res.provider,
-            provider_call_sid=call_res.external_id,
-            status=call_res.status,
-            error_message=None if call_res.ok else call_res.message,
-        )
-        db.session.add(call_log)
-        if call_res.ok:
-            any_accepted = True
-            notes.append(f"IVR call {call_res.status} ({call_res.provider})")
+        tp = get_telephony_provider()
+        if not tp.enabled:
+            notes.append("IVR disabled (TELEPHONY_ENABLED=false)")
         else:
-            notes.append(f"IVR: {call_res.message}")
-            if call_res.status == "failed":
-                any_failed = True
-                notify_patient_guardians(
-                    patient=patient,
-                    alert_type="call_failure",
-                    subject="CareBridge AI – Medication Call Delivery Failed",
-                    body=(
-                        f"Could not place automated reminder call to {patient.full_name} "
-                        f"({normalized_mobile}) for {event.medication.medicine_name}.\n"
-                        f"Reason: {call_res.message}"
-                    ),
-                    event_id=event.id,
-                    dedupe_prefix=f"call_fail:{event.id}:{event.retry_count}",
-                )
+            call_res = tp.place_outbound_call(normalized_mobile, event.id)
+            call_log = TelephonyCallLog(
+                patient_id=patient.id,
+                event_id=event.id,
+                direction="outbound",
+                to_number=normalized_mobile,
+                provider=call_res.provider,
+                provider_call_sid=call_res.external_id,
+                status=call_res.status,
+                error_message=None if call_res.ok else call_res.message,
+            )
+            db.session.add(call_log)
+            if call_res.ok:
+                any_accepted = True
+                notes.append(f"IVR call {call_res.status} ({call_res.provider})")
+            else:
+                notes.append(f"IVR: {call_res.message}")
+                if call_res.status == "failed":
+                    any_failed = True
+                    notify_patient_guardians(
+                        patient=patient,
+                        alert_type="call_failure",
+                        subject="CareBridge AI – Medication Call Delivery Failed",
+                        body=(
+                            f"Could not place automated reminder call to {patient.full_name} "
+                            f"({normalized_mobile}) for {event.medication.medicine_name}.\n"
+                            f"Reason: {call_res.message}"
+                        ),
+                        event_id=event.id,
+                        dedupe_prefix=f"call_fail:{event.id}:{event.retry_count}",
+                    )
 
     if want_sms:
         sms_text = event.reminder_message.sms_text if event.reminder_message else "CareBridge AI: Time for your scheduled medicine."
-        sms_res = get_sms_provider().send_sms(normalized_mobile, sms_text)
-        if sms_res.ok:
+        med_label = event.medication.medicine_name if event.medication else "Scheduled Medicine"
+        patient_label = patient.affectionate_name or patient.full_name
+        sms_log, sms_ok = send_patient_reminder_sms(
+            patient=patient,
+            body=sms_text,
+            subject=f"CareBridge AI – SMS Reminder: {med_label}",
+            event_id=event.id,
+            dedupe_key=f"patient_reminder_sms:{event.id}:{'f' if is_followup else 'i'}:{event.retry_count}",
+            dlt_variables=[patient_label, med_label, event.scheduled_local_time or ""],
+        )
+        if sms_ok:
             any_accepted = True
-            notes.append(f"SMS {sms_res.status} ({sms_res.provider})")
+            req_note = f", request_id: {sms_log.provider_message_id}" if sms_log.provider_message_id else ""
+            notes.append(f"SMS {sms_log.status} ({sms_log.provider}{req_note})")
         else:
-            notes.append(f"SMS: {sms_res.message}")
-            if sms_res.status == "failed":
+            notes.append(f"SMS: {sms_log.error_message or sms_log.status}")
+            if sms_log.status == "failed":
                 any_failed = True
 
     # Send medication reminder email directly to the PATIENT'S registered email (never guardian email!)

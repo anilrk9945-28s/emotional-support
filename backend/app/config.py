@@ -11,6 +11,12 @@ def _normalize_db_url(url: str) -> str:
     # Render/Heroku often supply postgres:// which SQLAlchemy 2.x requires as postgresql://
     if url.startswith("postgres://"):
         return url.replace("postgres://", "postgresql://", 1)
+    # Resolve relative SQLite URLs (e.g. sqlite:///carebridge_dev.db) against backend/ root
+    # instead of Flask-SQLAlchemy 3.x's instance/ directory so existing DB records are never missed!
+    if url.startswith("sqlite:///") and not url.startswith("sqlite:////") and url != "sqlite:///:memory:":
+        rel_path = url[len("sqlite:///"):]
+        if not Path(rel_path).is_absolute():
+            return f"sqlite:///{(BASE_DIR / rel_path).resolve()}"
     return url
 
 
@@ -34,9 +40,11 @@ class Config:
             "sqlite:////tmp/carebridge_dev.db" if _IS_VERCEL else f"sqlite:///{BASE_DIR / 'carebridge_dev.db'}",
         )
     )
+    _IS_POSTGRES = SQLALCHEMY_DATABASE_URI.startswith("postgresql://")
     SQLALCHEMY_TRACK_MODIFICATIONS = False
     SQLALCHEMY_ENGINE_OPTIONS = {
         "pool_pre_ping": True,
+        **({"pool_recycle": 300} if _IS_POSTGRES else {}),
     }
 
     MAX_CONTENT_LENGTH = 50 * 1024 * 1024  # 50 MB upload cap
@@ -65,6 +73,9 @@ class Config:
     S3_ENDPOINT_URL = os.getenv("S3_ENDPOINT_URL", "")
 
     # Provider Keys
+    # Browser speech synthesis & real uploaded family voice notes work without any external API.
+    # Keep external voice cloning (ElevenLabs) disabled unless explicitly enabled with an API key.
+    VOICE_ENABLED = os.getenv("VOICE_ENABLED", "false").lower() == "true"
     VOICE_PROVIDER = os.getenv("VOICE_PROVIDER", "elevenlabs")
     VOICE_PROVIDER_API_KEY = os.getenv("VOICE_PROVIDER_API_KEY", "")
     VOICE_PROVIDER_BASE_URL = os.getenv("VOICE_PROVIDER_BASE_URL", "https://api.elevenlabs.io/v1")
@@ -74,19 +85,25 @@ class Config:
     TTS_DEFAULT_MODEL = os.getenv("TTS_DEFAULT_MODEL", "eleven_multilingual_v2")
 
     SMS_ENABLED = os.getenv("SMS_ENABLED", "true").lower() == "true"
-    SMS_PROVIDER = os.getenv("SMS_PROVIDER", "twilio")
+    SMS_PROVIDER = os.getenv("SMS_PROVIDER", "fast2sms")
     SMS_PROVIDER_API_KEY = os.getenv("SMS_PROVIDER_API_KEY", "")
     SMS_PROVIDER_API_SECRET = os.getenv("SMS_PROVIDER_API_SECRET", "")
     SMS_SENDER_ID = os.getenv("SMS_SENDER_ID", "")
     FAST2SMS_API_KEY = os.getenv("FAST2SMS_API_KEY", "")
+    FAST2SMS_ROUTE = os.getenv("FAST2SMS_ROUTE", "q").strip().lower()
+    FAST2SMS_DLT_MESSAGE_ID = os.getenv("FAST2SMS_DLT_MESSAGE_ID", "").strip()
 
+    # Telephony IVR is disabled by default until a real provider is configured.
+    TELEPHONY_ENABLED = os.getenv("TELEPHONY_ENABLED", "false").lower() == "true"
     TELEPHONY_PROVIDER = os.getenv("TELEPHONY_PROVIDER", "twilio")
+    TELEPHONY_ACCOUNT_SID = os.getenv("TELEPHONY_ACCOUNT_SID", "")
     TELEPHONY_PROVIDER_API_KEY = os.getenv("TELEPHONY_PROVIDER_API_KEY", "")
     TELEPHONY_PROVIDER_API_SECRET = os.getenv("TELEPHONY_PROVIDER_API_SECRET", "")
     TELEPHONY_FROM_NUMBER = os.getenv("TELEPHONY_FROM_NUMBER", "")
     TELEPHONY_WEBHOOK_AUTH_TOKEN = os.getenv("TELEPHONY_WEBHOOK_AUTH_TOKEN", "")
     WEBHOOK_SIGNING_SECRET = os.getenv("WEBHOOK_SIGNING_SECRET", "")
 
+    EMAIL_ENABLED = os.getenv("EMAIL_ENABLED", "true").lower() == "true"
     EMAIL_PROVIDER = os.getenv("EMAIL_PROVIDER", "smtp")
     EMAIL_API_KEY = os.getenv("EMAIL_API_KEY", "")
     EMAIL_FROM_ADDRESS = os.getenv("EMAIL_FROM_ADDRESS", "noreply@carebridge.local")
@@ -96,6 +113,7 @@ class Config:
     SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "")
     SMTP_USE_TLS = os.getenv("SMTP_USE_TLS", "true").lower() == "true"
 
+    VIDEO_ENABLED = os.getenv("VIDEO_ENABLED", "true").lower() == "true"
     VIDEO_PROVIDER = os.getenv("VIDEO_PROVIDER", "local_slideshow")
     VIDEO_PROVIDER_API_KEY = os.getenv("VIDEO_PROVIDER_API_KEY", "")
     VIDEO_PROVIDER_BASE_URL = os.getenv("VIDEO_PROVIDER_BASE_URL", "")
@@ -138,6 +156,56 @@ class TestingConfig(Config):
 class ProductionConfig(Config):
     DEBUG = False
     ENV_MODE = "production"
+
+
+def _is_insecure_secret(val: str | None) -> bool:
+    s = (val or "").strip()
+    if len(s) < 32:
+        return True
+    lower = s.lower()
+    return lower.startswith(("dev-only", "replace-with", "change-me", "your-", "test-"))
+
+
+def validate_production_config(cfg: dict) -> tuple[list[str], list[str]]:
+    """Validate production security, database, and URL settings WITHOUT exposing secret values.
+
+    Returns: (errors, warnings)
+    """
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    secret_key = str(cfg.get("SECRET_KEY") or "")
+    jwt_key = str(cfg.get("JWT_SECRET_KEY") or "")
+    if _is_insecure_secret(secret_key):
+        errors.append("SECRET_KEY is missing, too short (<32 chars), or uses an insecure placeholder.")
+    if _is_insecure_secret(jwt_key):
+        errors.append("JWT_SECRET_KEY is missing, too short (<32 chars), or uses an insecure placeholder.")
+    if secret_key and jwt_key and secret_key == jwt_key:
+        errors.append("SECRET_KEY and JWT_SECRET_KEY must be distinct random values.")
+
+    if _is_insecure_secret(str(cfg.get("WEBHOOK_SIGNING_SECRET") or "")):
+        warnings.append("WEBHOOK_SIGNING_SECRET is missing or weak; incoming webhooks will fail closed.")
+    if _is_insecure_secret(str(cfg.get("CRON_SECRET") or "")):
+        warnings.append("CRON_SECRET is missing or weak; /api/reminders/internal/scheduler-tick will reject triggers (HTTP 503).")
+
+    db_uri = str(cfg.get("SQLALCHEMY_DATABASE_URI") or "")
+    if not db_uri or db_uri.startswith("sqlite"):
+        msg = "DATABASE_URL is using SQLite in production. Use managed PostgreSQL to avoid losing patient data during deployments."
+        if os.getenv("VERCEL"):
+            errors.append(msg)
+        else:
+            warnings.append(msg)
+
+    cors = cfg.get("CORS_ORIGINS") or []
+    if cors and all("localhost" in str(o) or "127.0.0.1" in str(o) for o in cors):
+        warnings.append("CORS_ORIGINS only lists localhost origins; set your production frontend domain.")
+
+    if str(cfg.get("PUBLIC_FRONTEND_URL") or "").startswith("http://localhost"):
+        warnings.append("PUBLIC_FRONTEND_URL still points to http://localhost.")
+    if str(cfg.get("PUBLIC_BACKEND_URL") or "").startswith("http://localhost"):
+        warnings.append("PUBLIC_BACKEND_URL still points to http://localhost.")
+
+    return errors, warnings
 
 
 config_by_name = {

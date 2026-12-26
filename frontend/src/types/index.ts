@@ -170,6 +170,7 @@ export interface VoiceConsent {
 
 export interface NotificationLog {
   id: string;
+  guardian_id?: string | null;
   patient_id: string | null;
   event_id: string | null;
   alert_type: string;
@@ -179,6 +180,7 @@ export interface NotificationLog {
   body: string;
   status: string;
   provider: string | null;
+  provider_message_id?: string | null;
   error_message: string | null;
   retry_count: number;
   is_read: boolean;
@@ -259,13 +261,25 @@ export interface EmergencyContact {
   notes: string | null;
 }
 
+export type IntegrationConnectionStatus =
+  | "connected"
+  | "needs_credentials"
+  | "disabled"
+  | "connection_failed";
+
 export interface IntegrationStatusMap {
   [key: string]: {
     provider?: string;
     backend?: string;
     configured: boolean;
+    status?: IntegrationConnectionStatus;
+    tested?: boolean;
+    status_message?: string;
+    optional?: boolean;
+    route?: string | null;
     required_env: string[];
     ffmpeg_available?: boolean;
+    is_vercel?: boolean;
     mode?: string;
   };
 }

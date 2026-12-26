@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 from app.extensions import db
 from app.models import MedicationEvent, MedicationResponseMonitor, Patient
 from app.services.push_service import send_web_push_to_patient
-from app.services.notification_service import notify_patient_guardians
+from app.services.notification_service import notify_patient_guardians, send_patient_reminder_sms
 
 logger = logging.getLogger("carebridge.monitor")
 
@@ -124,7 +124,7 @@ def process_response_monitors(now: datetime | None = None) -> dict:
         if monitor.state == "awaiting_initial":
             deadline = _ensure_utc(monitor.initial_deadline_utc)
             if deadline and now >= deadline:
-                # 15 minutes elapsed with no response -> send follow-up interactive Web Push notification!
+                # 15 minutes elapsed with no response -> send follow-up Web Push + SMS (if enabled)
                 push_res = send_web_push_to_patient(
                     patient=patient,
                     title="CareBridge AI - Medicine Reminder",
@@ -133,14 +133,34 @@ def process_response_monitors(now: datetime | None = None) -> dict:
                     tag=f"med-followup-{event.id}-{monitor.cycle_number}",
                     event_id=event.id,
                 )
+                sms_note = ""
+                pref = (patient.reminder_delivery_preference or "ivr_and_sms").lower()
+                want_sms = "sms" in pref or "both" in pref or patient.device_type == "keypad"
+                if want_sms:
+                    med_name = event.medication.medicine_name if event.medication else "Scheduled medicine"
+                    patient_label = patient.affectionate_name or patient.full_name
+                    followup_sms_text = (
+                        f"CareBridge AI Reminder: {patient_label}, gentle follow-up for your "
+                        f"{med_name} scheduled at {event.scheduled_local_time}. Please confirm once taken."
+                    )
+                    sms_log, _ = send_patient_reminder_sms(
+                        patient=patient,
+                        body=followup_sms_text,
+                        subject=f"CareBridge AI – Follow-up SMS: {med_name}",
+                        event_id=event.id,
+                        dedupe_key=f"patient_followup_sms:{event.id}:{monitor.cycle_number}",
+                        alert_type="patient_followup_sms",
+                        dlt_variables=[patient_label, med_name, event.scheduled_local_time or ""],
+                    )
+                    sms_note = f" Follow-up SMS: {sms_log.status}."
                 event.followup_sent_at = now
                 event.retry_count = (event.retry_count or 0) + 1
                 monitor.state = "awaiting_followup"
                 monitor.followup_sent_at = now
                 monitor.followup_deadline_utc = now + timedelta(minutes=FOLLOWUP_WAIT_MINUTES)
                 monitor.last_note = (
-                    f"15-min timeout reached; follow-up push sent ({push_res['sent']}/{push_res['total_devices']} device(s)). "
-                    f"Waiting {FOLLOWUP_WAIT_MINUTES} min more before marking UNCONFIRMED."
+                    f"15-min timeout reached; follow-up push sent ({push_res['sent']}/{push_res['total_devices']} device(s))."
+                    f"{sms_note} Waiting {FOLLOWUP_WAIT_MINUTES} min more before marking UNCONFIRMED."
                 )
                 db.session.commit()
                 stats["followup_pushes"] += 1

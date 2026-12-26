@@ -15,6 +15,18 @@ def create_app(config_name: str = "development") -> Flask:
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
 
+    # Validate production security & DB configuration (never prints secret values!)
+    if config_name == "production" and not app.config.get("TESTING"):
+        from app.config import validate_production_config
+        cfg_errors, cfg_warnings = validate_production_config(app.config)
+        for w in cfg_warnings:
+            app.logger.warning("Production config warning: %s", w)
+        for e in cfg_errors:
+            app.logger.error("Production config ERROR: %s", e)
+        import os as _os
+        if cfg_errors and _os.getenv("STRICT_PROD_CONFIG", "false").lower() == "true":
+            raise RuntimeError("Invalid production configuration: " + " | ".join(cfg_errors))
+
     # Extensions
     db.init_app(app)
     migrate.init_app(app, db)
