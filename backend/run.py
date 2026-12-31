@@ -1,7 +1,8 @@
 import os
 from app import create_app
 
-env = os.getenv("FLASK_ENV", "development")
+default_env = "production" if os.getenv("VERCEL") else "development"
+env = os.getenv("FLASK_ENV") or default_env
 app = create_app(env)
 
 if __name__ == "__main__":

@@ -34,11 +34,9 @@ class Config:
 
     # On Vercel serverless, the repo filesystem is read-only except /tmp
     _IS_VERCEL = bool(os.getenv("VERCEL"))
+    _DEFAULT_DB_URL = "sqlite:////tmp/carebridge_dev.db" if _IS_VERCEL else f"sqlite:///{BASE_DIR / 'carebridge_dev.db'}"
     SQLALCHEMY_DATABASE_URI = _normalize_db_url(
-        os.getenv(
-            "DATABASE_URL",
-            "sqlite:////tmp/carebridge_dev.db" if _IS_VERCEL else f"sqlite:///{BASE_DIR / 'carebridge_dev.db'}",
-        )
+        (os.getenv("DATABASE_URL") or "").strip() or _DEFAULT_DB_URL
     )
     _IS_POSTGRES = SQLALCHEMY_DATABASE_URI.startswith("postgresql://")
     SQLALCHEMY_TRACK_MODIFICATIONS = False
@@ -51,13 +49,17 @@ class Config:
 
     PUBLIC_FRONTEND_URL = os.getenv("PUBLIC_FRONTEND_URL", "http://localhost:5173").rstrip("/")
     PUBLIC_BACKEND_URL = os.getenv("PUBLIC_BACKEND_URL", "http://localhost:5000").rstrip("/")
-    CORS_ORIGINS = [
-        o.strip()
-        for o in os.getenv(
-            "CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
-        ).split(",")
-        if o.strip()
-    ]
+    _raw_cors = (os.getenv("CORS_ORIGINS") or "").strip()
+    if _raw_cors:
+        CORS_ORIGINS = [o.strip() for o in _raw_cors.split(",") if o.strip()]
+    else:
+        CORS_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173"]
+        for _host_env in ("VERCEL_PROJECT_PRODUCTION_URL", "VERCEL_URL"):
+            _host = (os.getenv(_host_env) or "").strip()
+            if _host:
+                _origin = _host if _host.startswith(("http://", "https://")) else f"https://{_host}"
+                if _origin not in CORS_ORIGINS:
+                    CORS_ORIGINS.append(_origin)
 
     # Private Storage (uses /tmp on Vercel serverless where app filesystem is read-only)
     STORAGE_BACKEND = os.getenv("STORAGE_BACKEND", "local")

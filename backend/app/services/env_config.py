@@ -82,6 +82,12 @@ def update_env_and_reload(updates: dict) -> list[str]:
         if k not in written:
             new_lines.append(f"{k}={v}")
 
+    if os.getenv("VERCEL"):
+        raise OSError(
+            "Cannot write backend/.env on Vercel serverless (read-only filesystem). "
+            "Set environment variables in Vercel Project Settings -> Environment Variables instead."
+        )
+
     ENV_FILE.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
 
     # Apply to os.environ and active Flask config immediately

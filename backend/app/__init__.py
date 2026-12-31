@@ -1,5 +1,8 @@
 import logging
+import os
 from flask import Flask, jsonify
+from sqlalchemy import inspect, text
+from sqlalchemy.exc import SQLAlchemyError
 from app.config import config_by_name
 from app.extensions import db, migrate, jwt, cors, limiter
 from app.models import RevokedToken
@@ -102,9 +105,25 @@ def create_app(config_name: str = "development") -> Flask:
     @app.route("/api/health", methods=["GET"])
     def health():
         from app.providers import get_integrations_status
+        db_uri = str(app.config.get("SQLALCHEMY_DATABASE_URI") or "")
+        engine_name = "postgresql" if db_uri.startswith("postgresql") else ("sqlite" if db_uri.startswith("sqlite") else "other")
+        db_status = {
+            "engine": engine_name,
+            "persistent": engine_name != "sqlite",
+            "connected": False,
+            "tables_ready": False,
+        }
+        try:
+            db.session.execute(text("SELECT 1"))
+            db_status["connected"] = True
+            db_status["tables_ready"] = inspect(db.engine).has_table("users")
+        except Exception as exc:
+            db.session.rollback()
+            db_status["error"] = exc.__class__.__name__
         return jsonify({
-            "status": "ok",
+            "status": "ok" if db_status["connected"] and db_status["tables_ready"] else "degraded",
             "service": "CareBridge AI API",
+            "database": db_status,
             "integrations": get_integrations_status(),
         }), 200
 
@@ -117,16 +136,43 @@ def create_app(config_name: str = "development") -> Flask:
     def payload_too_large(e):
         return jsonify({"error": "Uploaded file exceeds maximum allowed size (50 MB)."}), 413
 
+    @app.errorhandler(SQLAlchemyError)
+    def handle_db_error(e):
+        app.logger.exception("Database error: %s", e)
+        try:
+            db.session.rollback()
+        except Exception:
+            pass
+        msg = str(e).lower()
+        if "no such table" in msg or "does not exist" in msg:
+            return jsonify({
+                "error": "Database tables are not initialized. Please configure DATABASE_URL and run migrations."
+            }), 500
+        return jsonify({"error": "Database service error. Please verify DATABASE_URL configuration."}), 500
+
     @app.errorhandler(500)
     def internal_error(e):
-        db.session.rollback()
+        app.logger.exception("Unhandled server error: %s", e)
+        try:
+            db.session.rollback()
+        except Exception:
+            pass
         return jsonify({"error": "Internal server error."}), 500
 
-    # Auto-create tables only in testing or when explicitly requested (dev/prod use Flask-Migrate)
-    import os
-    if app.config.get("TESTING") or os.getenv("AUTO_CREATE_TABLES", "false").lower() == "true":
+    # Auto-create tables in testing, when explicitly requested, or on Vercel serverless cold start
+    # (unless AUTO_CREATE_TABLES=false is explicitly set).
+    auto_create_env = os.getenv("AUTO_CREATE_TABLES")
+    should_auto_create = (
+        app.config.get("TESTING")
+        or (auto_create_env is not None and auto_create_env.lower() == "true")
+        or (auto_create_env is None and bool(os.getenv("VERCEL")))
+    )
+    if should_auto_create:
         with app.app_context():
-            db.create_all()
+            try:
+                db.create_all()
+            except Exception as exc:
+                app.logger.exception("Could not initialize database tables automatically: %s", exc)
 
     # Optional in-process scheduler ONLY when explicitly enabled (single-instance dev)
     if app.config.get("ENABLE_IN_PROCESS_SCHEDULER") and not app.config.get("TESTING"):

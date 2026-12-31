@@ -71,7 +71,10 @@ def configure_integrations(guardian: Guardian):
     Never echoes secrets back to the browser.
     """
     data = request.get_json(silent=True) or {}
-    updated_keys = update_env_and_reload(data)
+    try:
+        updated_keys = update_env_and_reload(data)
+    except OSError as exc:
+        return jsonify({"error": str(exc)}), 400
     if not updated_keys:
         return jsonify({"error": "No valid credential fields provided."}), 400
     log_audit(
