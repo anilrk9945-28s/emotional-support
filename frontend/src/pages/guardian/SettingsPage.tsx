@@ -231,6 +231,8 @@ export const SettingsPage: React.FC = () => {
 
   if (loading || !profile) return <LoadingSpinner />;
 
+  const isVercel = Boolean(integrations.video_generation?.is_vercel);
+
   return (
     <div className="space-y-6">
       <div>
@@ -313,10 +315,33 @@ export const SettingsPage: React.FC = () => {
       <form onSubmit={saveCredentials} className="glass-card rounded-3xl p-6 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h2 className="text-base font-bold text-[#18323D]">Connect Live Providers (Saves to backend/.env)</h2>
-            <p className="text-xs text-[#536E7A]">Leave any field blank to keep its existing value. Secrets are write-only and never sent back to the browser.</p>
+            <h2 className="text-base font-bold text-[#18323D]">
+              {isVercel
+                ? "Test Live Providers (Configure Keys in Vercel)"
+                : "Connect Live Providers (Saves to backend/.env)"}
+            </h2>
+            <p className="text-xs text-[#536E7A]">
+              {isVercel
+                ? "Vercel serverless uses a read-only filesystem, so add or update secrets in Vercel Project Settings → Environment Variables and redeploy. Use the Test buttons below to verify them."
+                : "Leave any field blank to keep its existing value. Secrets are write-only and never sent back to the browser."}
+            </p>
           </div>
         </div>
+        {isVercel && (
+          <div className="rounded-xl border border-sky-200 bg-sky-50 px-4 py-3 text-xs text-sky-900 space-y-1">
+            <p className="font-semibold">Required Vercel Environment Variables (no secrets stored in browser):</p>
+            <p>
+              <strong>Email (Gmail SMTP):</strong> <code>SMTP_HOST</code>, <code>SMTP_PORT</code>,{" "}
+              <code>SMTP_USERNAME</code>, <code>SMTP_PASSWORD</code> (16-char App Password)
+            </p>
+            <p>
+              <strong>SMS (Optional — Fast2SMS):</strong> <code>FAST2SMS_API_KEY</code>, <code>FAST2SMS_ROUTE</code> (<code>q</code> or <code>dlt</code>)
+            </p>
+            <p>
+              <strong>Web Push (Optional — VAPID):</strong> <code>VAPID_PUBLIC_KEY</code>, <code>VAPID_PRIVATE_KEY</code>
+            </p>
+          </div>
+        )}
 
         {testResult && (
           <div
@@ -491,8 +516,18 @@ export const SettingsPage: React.FC = () => {
           />
         </div>
 
-        <button type="submit" disabled={savingCreds} className="cb-btn-primary">
-          <Save className="h-4 w-4" /> {savingCreds ? "Saving..." : "Save Credentials & Reload Now"}
+        <button
+          type="submit"
+          disabled={savingCreds || isVercel}
+          title={isVercel ? "Configure environment variables in Vercel Project Settings on production deployments." : undefined}
+          className="cb-btn-primary disabled:opacity-50 disabled:cursor-not-allowed"
+        >
+          <Save className="h-4 w-4" />{" "}
+          {isVercel
+            ? "Save Disabled on Vercel (Use Vercel Env Vars)"
+            : savingCreds
+            ? "Saving..."
+            : "Save Credentials & Reload Now"}
         </button>
       </form>
 

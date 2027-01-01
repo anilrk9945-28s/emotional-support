@@ -30,7 +30,6 @@ def dashboard_summary(guardian: Guardian):
         pids = get_guardian_patient_ids(guardian)
 
     now = datetime.now(timezone.utc)
-    today_str = now.strftime("%Y-%m-%d")
 
     if not pids:
         return jsonify({
@@ -51,13 +50,25 @@ def dashboard_summary(guardian: Guardian):
             "disclaimer": "All confirmations are patient-reported acknowledgments, not medically verified ingestion.",
         }), 200
 
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+    patients_list = Patient.query.filter(Patient.id.in_(pids)).all()
+    today_dates = set()
+    for p in patients_list:
+        try:
+            tz = ZoneInfo(p.timezone or "Asia/Kolkata")
+        except (ZoneInfoNotFoundError, KeyError, ValueError):
+            tz = ZoneInfo("Asia/Kolkata")
+        today_dates.add(now.astimezone(tz).strftime("%Y-%m-%d"))
+    if not today_dates:
+        today_dates.add(now.strftime("%Y-%m-%d"))
+
     total_patients = Patient.query.filter(Patient.id.in_(pids), Patient.is_active.is_(True)).count()
     active_medications = Medication.query.filter(
         Medication.patient_id.in_(pids), Medication.status == "active"
     ).count()
     todays_events = MedicationEvent.query.filter(
         MedicationEvent.patient_id.in_(pids),
-        MedicationEvent.scheduled_local_date == today_str,
+        MedicationEvent.scheduled_local_date.in_(list(today_dates)),
     ).all()
 
     confirmed_ack = MedicationEvent.query.filter(
@@ -96,7 +107,7 @@ def dashboard_summary(guardian: Guardian):
     )
 
     patient_statuses = []
-    for p in Patient.query.filter(Patient.id.in_(pids)).all():
+    for p in patients_list:
         last_ev = (
             MedicationEvent.query.filter_by(patient_id=p.id)
             .order_by(MedicationEvent.scheduled_for_utc.desc())

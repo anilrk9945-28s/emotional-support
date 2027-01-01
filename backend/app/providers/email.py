@@ -7,6 +7,7 @@ Honest & safe behavior:
 - Validates sender and recipient email formats before attempting SMTP login.
 """
 import logging
+import os
 import re
 import smtplib
 from email.message import EmailMessage
@@ -65,13 +66,14 @@ class EmailProviderAdapter:
         recipient = (to_email or "").strip()
         masked_to = _mask_email(recipient)
 
+        _env_hint = "Vercel Environment Variables" if os.getenv("VERCEL") else "backend .env"
         if not self.enabled:
             logger.info("Email skipped (disabled): to=%s", masked_to)
             return ProviderResult(
                 ok=False,
                 status="disabled",
                 provider=self.provider,
-                message="Email sending is disabled (EMAIL_ENABLED=false in backend .env).",
+                message=f"Email sending is disabled (EMAIL_ENABLED=false in {_env_hint}).",
             )
 
         if not self.is_configured:
@@ -82,7 +84,7 @@ class EmailProviderAdapter:
                 provider=self.provider,
                 message=(
                     f"Email provider ({self.provider}) is not configured. Configure SMTP_* or "
-                    "EMAIL_PROVIDER=sendgrid + EMAIL_API_KEY in backend .env. Email was NOT sent."
+                    f"EMAIL_PROVIDER=sendgrid + EMAIL_API_KEY in {_env_hint}. Email was NOT sent."
                 ),
             )
 

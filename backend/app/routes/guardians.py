@@ -110,6 +110,7 @@ def verify_integration(guardian: Guardian, service: str):
         "status": res.status,
         "provider": res.provider,
         "message": res.message,
+        **({} if res.ok else {"error": res.message}),
         "integrations": get_integrations_status(),
     }), (200 if res.ok else 400)
 
@@ -130,7 +131,13 @@ def test_integration(guardian: Guardian, service: str):
             "CareBridge AI – Test Email Alert",
             "Your CareBridge AI email notification channel is working! Medicine reminders and missed-response alerts will arrive here.",
         )
-        return jsonify({"ok": res.ok, "status": res.status, "provider": res.provider, "message": res.message}), (200 if res.ok else 400)
+        return jsonify({
+            "ok": res.ok,
+            "status": res.status,
+            "provider": res.provider,
+            "message": res.message,
+            **({} if res.ok else {"error": res.message}),
+        }), (200 if res.ok else 400)
 
     if svc == "sms":
         raw_phone = (data.get("to") or guardian.user.phone or "").strip()
@@ -217,6 +224,7 @@ def test_integration(guardian: Guardian, service: str):
             "delivery_report_available": bool(res.external_id and sm.provider == "fast2sms"),
             "notification_log_id": test_log.id,
             "message": res.message,
+            **({} if res.ok else {"error": res.message}),
             "integrations": get_integrations_status(),
         }), (200 if res.ok else 400)
 

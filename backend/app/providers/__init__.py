@@ -8,6 +8,7 @@ States:
 - "needs_credentials" : Missing required env vars OR credentials have not been tested yet.
 """
 import hashlib
+import os
 import smtplib
 import requests
 from flask import current_app
@@ -265,11 +266,13 @@ def get_integrations_status() -> dict:
         sms.fast2sms_dlt_message_id,
         str(sms.enabled),
     )
-    sms_missing_msg = "Set SMS provider credentials in backend .env."
+    _is_vercel = bool(os.getenv("VERCEL"))
+    _env_hint = "Vercel Project Settings → Environment Variables" if _is_vercel else "backend/.env"
+    sms_missing_msg = f"Set SMS provider credentials in {_env_hint}."
     if sms.provider == "fast2sms":
         ok_sms_cfg, sms_cfg_err = sms.validate_fast2sms_config()
         if not ok_sms_cfg and sms_cfg_err:
-            sms_missing_msg = sms_cfg_err
+            sms_missing_msg = sms_cfg_err.replace("backend .env", _env_hint)
     sms_status, sms_tested, sms_msg = _resolve_status(
         service="sms",
         enabled=sms.enabled,
@@ -300,7 +303,7 @@ def get_integrations_status() -> dict:
         enabled=email_enabled,
         configured=email.is_configured,
         fingerprint=email_fp,
-        missing_message="Set SMTP_* or SendGrid credentials.",
+        missing_message=f"Set SMTP_* or SendGrid credentials in {_env_hint}.",
         untested_message="Credentials saved — click Test Connection to verify.",
     )
 
@@ -325,7 +328,7 @@ def get_integrations_status() -> dict:
         enabled=True,
         configured=bool(vapid_pub and vapid_priv),
         fingerprint=push_fp,
-        missing_message="Set VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY.",
+        missing_message=f"Set VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY in {_env_hint}.",
         untested_message="VAPID keys present — click Test Connection to verify.",
     )
 

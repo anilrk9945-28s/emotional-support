@@ -72,7 +72,7 @@ export async function apiRequest<T = any>(
   if (!res.ok) {
     if (contentType.includes("application/json")) {
       const errData = await res.json();
-      throw new ApiError(errData.error || `Request failed (${res.status})`, res.status);
+      throw new ApiError(errData.error || errData.message || `Request failed (${res.status})`, res.status);
     }
     throw new ApiError(`Request failed (${res.status})`, res.status);
   }

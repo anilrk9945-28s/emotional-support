@@ -89,6 +89,7 @@ export const DashboardPage: React.FC = () => {
   if (!data) return null;
 
   const { stats, integrations } = data;
+  const isVercel = Boolean(integrations.video_generation?.is_vercel);
   const unconfigured = Object.entries(integrations).filter(
     ([k, v]) => !v.configured && k !== "storage" && v.status !== "disabled" && !v.optional
   );
@@ -130,11 +131,19 @@ export const DashboardPage: React.FC = () => {
           <div className="flex items-start gap-3">
             <PlugZap className="h-5 w-5 text-amber-700 mt-0.5 shrink-0" />
             <div className="text-sm text-amber-900">
-              <p className="font-semibold">Development Mode — External Providers Not Connected</p>
+              <p className="font-semibold">
+                {isVercel
+                  ? "External Providers Not Configured"
+                  : "Development Mode — External Providers Not Connected"}
+              </p>
               <p className="mt-0.5 text-amber-800/90">
                 Missing API credentials for:{" "}
                 <strong>{unconfigured.map(([k]) => k.replace(/_/g, " ")).join(", ")}</strong>. Messages and calls are
-                never faked as delivered. Configure keys in <code className="rounded bg-amber-100 px-1">backend/.env</code> to enable live delivery.
+                never faked as delivered. Configure keys in{" "}
+                <code className="rounded bg-amber-100 px-1">
+                  {isVercel ? "Vercel Project Settings → Environment Variables" : "backend/.env"}
+                </code>{" "}
+                to enable live delivery.
               </p>
             </div>
           </div>

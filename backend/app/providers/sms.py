@@ -8,6 +8,7 @@ Honest behavior:
 - NEVER attempts to attach audio files to standard SMS for keypad phones.
 """
 import logging
+import os
 import re
 import requests
 from app.providers.base import ProviderResult
@@ -132,10 +133,11 @@ class SMSProviderAdapter:
 
     def validate_fast2sms_config(self) -> tuple[bool, str | None]:
         """Validate Fast2SMS route and required credentials WITHOUT sending any SMS."""
+        _env_hint = "Vercel Environment Variables" if os.getenv("VERCEL") else "backend .env"
         if not self.enabled:
-            return False, "SMS sending is disabled (SMS_ENABLED=false in backend .env)."
+            return False, f"SMS sending is disabled (SMS_ENABLED=false in {_env_hint})."
         if not self._effective_fast2sms_key:
-            return False, "FAST2SMS_API_KEY is missing in backend .env."
+            return False, f"FAST2SMS_API_KEY is missing in {_env_hint}."
         if self.fast2sms_route not in ("q", "dlt"):
             return False, (
                 f"Invalid FAST2SMS_ROUTE='{self.fast2sms_route}'. "
@@ -182,7 +184,7 @@ class SMSProviderAdapter:
                 ok=False,
                 status="unconfigured",
                 provider=self.provider,
-                message="SMS sending is disabled (SMS_ENABLED=false in backend .env).",
+                message=f"SMS sending is disabled (SMS_ENABLED=false in {'Vercel Environment Variables' if os.getenv('VERCEL') else 'backend .env'}).",
                 data={"masked_to": masked_to},
             )
 
@@ -196,7 +198,7 @@ class SMSProviderAdapter:
                 status="unconfigured",
                 provider=self.provider,
                 message=(
-                    f"SMS provider ({self.provider}) is not configured. Check your API key settings in backend .env. "
+                    f"SMS provider ({self.provider}) is not configured. Check your API key settings in {'Vercel Environment Variables' if os.getenv('VERCEL') else 'backend .env'}. "
                     "Message was NOT sent."
                 ),
                 data={"masked_to": masked_to},
@@ -471,7 +473,7 @@ class SMSProviderAdapter:
                 ok=False,
                 status="unconfigured",
                 provider="fast2sms",
-                message="FAST2SMS_API_KEY is missing in backend .env.",
+                message=f"FAST2SMS_API_KEY is missing in {'Vercel Environment Variables' if os.getenv('VERCEL') else 'backend .env'}.",
             )
         if not rid:
             return ProviderResult(

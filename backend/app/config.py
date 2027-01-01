@@ -108,7 +108,11 @@ class Config:
     EMAIL_ENABLED = os.getenv("EMAIL_ENABLED", "true").lower() == "true"
     EMAIL_PROVIDER = os.getenv("EMAIL_PROVIDER", "smtp")
     EMAIL_API_KEY = os.getenv("EMAIL_API_KEY", "")
-    EMAIL_FROM_ADDRESS = os.getenv("EMAIL_FROM_ADDRESS", "noreply@carebridge.local")
+    EMAIL_FROM_ADDRESS = (
+        (os.getenv("EMAIL_FROM_ADDRESS") or "").strip()
+        or (os.getenv("SMTP_USERNAME") or "").strip()
+        or "noreply@carebridge.local"
+    )
     SMTP_HOST = os.getenv("SMTP_HOST", "")
     SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
     SMTP_USERNAME = os.getenv("SMTP_USERNAME", "")
